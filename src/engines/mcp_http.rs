@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use crate::engine::auth::ApiKeyAuth;
 use crate::engine::mcp::{call_result, content_text, text_blocks, tool_call_request};
 use crate::engine::template::render_json_template;
 use crate::engine::util::*;
@@ -45,6 +46,7 @@ pub struct McpHttp {
     result_format: ResultFormat,
     headers: Vec<(String, String)>,
     cookies: Vec<(String, String)>,
+    auth: ApiKeyAuth,
     session_id: String,
 }
 
@@ -116,6 +118,7 @@ impl McpHttp {
             result_format,
             headers: string_pairs(config.extra.get("headers")),
             cookies: string_pairs(config.extra.get("cookies")),
+            auth: ApiKeyAuth::from_config(config)?,
             session_id,
         }))
     }
@@ -144,6 +147,7 @@ impl Engine for McpHttp {
         for (name, value) in &self.cookies {
             request = request.cookie(name, value);
         }
+        request = self.auth.apply(request);
         Ok(request)
     }
 

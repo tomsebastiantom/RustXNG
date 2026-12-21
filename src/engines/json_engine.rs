@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use crate::engine::auth::ApiKeyAuth;
 use crate::engine::template::render_json_template;
 use crate::engine::util::*;
 use crate::engine::{
@@ -53,6 +54,7 @@ pub struct JsonEngine {
     time_range_map: Vec<(String, String)>,
     headers: Vec<(String, String)>,
     cookies: Vec<(String, String)>,
+    auth: ApiKeyAuth,
     language_all: String,
     language_map: Vec<(String, String)>,
 }
@@ -140,6 +142,7 @@ impl JsonEngine {
             time_range_map: string_pairs(config.extra.get("time_range_map")),
             headers: string_pairs(config.extra.get("headers")),
             cookies: string_pairs(config.extra.get("cookies")),
+            auth: ApiKeyAuth::from_config(config)?,
             language_all: config.opt_str("language_all").unwrap_or("en").to_string(),
             language_map: string_pairs(config.extra.get("language_map")),
         }))
@@ -253,6 +256,7 @@ impl Engine for JsonEngine {
         for (name, value) in &self.cookies {
             request = request.cookie(name, value);
         }
+        request = self.auth.apply(request);
         if let Some(body) = json_body {
             request = request
                 .header("Content-Type", "application/json")

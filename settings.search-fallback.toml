@@ -14,12 +14,15 @@ staged_tier = 1
 staged_min_results = 1
 timeout_limit = 15.0
 engine_priority = [
+  "exaapi",
   "exa mcp",
   "tavily",
+  "parallel",
   "parallel mcp",
   "firecrawl",
   "keenable",
   "anysearch",
+  "you keyed",
   "you",
   "bing",
 ]
@@ -33,6 +36,14 @@ disabled = false
 relevance_gate = true
 weight = 1.0
 timeout = 4.0
+
+[[engines]]
+name = "exaapi"
+disabled = false
+requires_key = true
+api_key_env = "EXA_API_KEY"
+weight = 1.5
+timeout = 20.0
 
 [[engines]]
 name = "exa mcp"
@@ -58,10 +69,33 @@ results_query = "results"
 url_query = "url"
 title_query = "title"
 content_query = "content"
-headers = { "x-tavily-access-mode" = "keyless", accept = "application/json" }
+headers = { accept = "application/json" }
+api_key_env = "TAVILY_API_KEY"
+api_key_header = "Authorization"
+api_key_prefix = "Bearer "
+keyless_headers = { "x-tavily-access-mode" = "keyless" }
 disabled = false
 weight = 1.2
 timeout = 15.0
+
+[[engines]]
+name = "parallel"
+engine = "json_engine"
+shortcut = "par"
+categories = ["general", "web"]
+search_url = "https://api.parallel.ai/v1/search"
+request_body_json = { objective = "{query}", search_queries = ["{query}"], mode = "fast", advanced_settings = { max_results = 5 } }
+results_query = "results"
+url_query = "url"
+title_query = "title"
+content_query = "excerpts"
+headers = { accept = "application/json" }
+api_key_env = "PARALLEL_API_KEY"
+api_key_header = "x-api-key"
+requires_key = true
+disabled = false
+weight = 1.3
+timeout = 25.0
 
 [[engines]]
 name = "parallel mcp"
@@ -88,6 +122,9 @@ url_query = "url"
 title_query = "title"
 content_query = "description"
 headers = { accept = "application/json" }
+api_key_env = "FIRECRAWL_API_KEY"
+api_key_header = "Authorization"
+api_key_prefix = "Bearer "
 disabled = false
 weight = 1.0
 timeout = 20.0
@@ -114,9 +151,31 @@ url_query = "url"
 title_query = "title"
 content_query = "snippet"
 relevance_gate = true
+headers = { accept = "application/json" }
+api_key_env = "ANYSEARCH_API_KEY"
+api_key_header = "Authorization"
+api_key_prefix = "Bearer "
 disabled = false
 weight = 1.0
 timeout = 12.0
+
+[[engines]]
+name = "you keyed"
+engine = "json_engine"
+shortcut = "youk"
+categories = ["general", "web"]
+search_url = "https://ydc-index.io/v1/search?query={query}&count=5"
+results_query = "results/web"
+url_query = "url"
+title_query = "title"
+content_query = "description"
+headers = { accept = "application/json", "user-agent" = "rustxng-search" }
+api_key_env = "YDC_API_KEY"
+api_key_header = "X-API-Key"
+requires_key = true
+disabled = false
+weight = 0.8
+timeout = 15.0
 
 [[engines]]
 name = "you"

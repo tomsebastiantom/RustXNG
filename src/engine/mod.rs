@@ -4,6 +4,7 @@
 //! EngineResponse back into a list of EngineItems. Like upstream, both
 //! functions are synchronous; the network layer is asynchronous.
 
+pub mod auth;
 pub mod mcp;
 pub mod relevance;
 pub mod state;
@@ -486,6 +487,10 @@ impl EngineRegistry {
     pub fn from_settings(settings: &Settings) -> Result<Self, String> {
         let mut registry = Self::default();
         for config in settings.enabled_engines() {
+            if config.opt_bool("requires_key").unwrap_or(false) && !has_configured_api_key(config) {
+                tracing::debug!(engine = %config.name, "engine requires an API key; skipped");
+                continue;
+            }
             let handle = match crate::engines::build(config) {
                 Ok(handle) => handle,
                 Err(error) => {
@@ -615,6 +620,25 @@ impl EngineRegistry {
     pub fn weight_of(&self, name: &str) -> f64 {
         self.get(name).map(|engine| engine.weight()).unwrap_or(1.0)
     }
+}
+
+/// Whether an engine has a non-empty literal key or its configured environment
+/// variable is populated. Used by the optional `requires_key` gate.
+fn has_configured_api_key(config: &EngineConfig) -> bool {
+    config
+        .api_key
+        .as_deref()
+        .or_else(|| config.opt_str("api_key"))
+        .is_some_and(|value| !value.trim().is_empty())
+        || config
+            .opt_str("api_key_env")
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .is_some_and(|name| {
+                std::env::var(name)
+                    .ok()
+                    .is_some_and(|value| !value.trim().is_empty())
+            })
 }
 
 #[cfg(test)]
