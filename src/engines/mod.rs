@@ -136,6 +136,7 @@ pub mod marginalia;
 #[cfg(feature = "db-engines")]
 pub mod mariadb_server;
 pub mod mastodon;
+pub mod mcp_http;
 pub mod mediathekviewweb;
 pub mod mediawiki;
 pub mod meilisearch;
@@ -293,6 +294,7 @@ pub fn build(config: &EngineConfig) -> Result<EngineHandle, String> {
         "wikipedia_entities" => wikipedia::Wikipedia::entities_from_config(config)?,
         "wikipedia_any" => wikipedia::Wikipedia::any_words_from_config(config)?,
         "json_engine" => json_engine::JsonEngine::from_config(config)?,
+        "mcp_http" => mcp_http::McpHttp::from_config(config)?,
         "mediawiki" => mediawiki::MediaWiki::from_config(config)?,
         "xpath" => xpath::XPathEngine::from_config(config)?,
         "andisearch" => andisearch::Andisearch::from_config(config)?,

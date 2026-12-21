@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use crate::engine::template::render_json_template;
 use crate::engine::util::*;
 use crate::engine::{
     Engine, EngineDefaults, EngineError, EngineItem, EngineMeta, EngineRequest, EngineResponse,
@@ -33,6 +34,9 @@ pub struct JsonEngine {
     search_url: String,
     method: String,
     request_body: Option<String>,
+    /// Optional JSON request body template. String values may contain
+    /// placeholders such as `{query}`; the JSON serializer handles escaping.
+    request_body_json: Option<Value>,
     results_query: String,
     url_query: String,
     title_query: String,
@@ -66,11 +70,37 @@ impl JsonEngine {
                 .map(str::to_string)
                 .ok_or_else(|| format!("json_engine {:?} needs {key}", config.name))
         };
+        let request_body = config.opt_str("request_body").map(str::to_string);
+        let request_body_json = match config.extra.get("request_body_json") {
+            Some(value) => {
+                let json = serde_json::to_value(value).map_err(|error| {
+                    format!(
+                        "json_engine {:?} request_body_json is not valid JSON data: {error}",
+                        config.name
+                    )
+                })?;
+                if !json.is_object() && !json.is_array() {
+                    return Err(format!(
+                        "json_engine {:?} request_body_json must be a table or array",
+                        config.name
+                    ));
+                }
+                Some(json)
+            }
+            None => None,
+        };
+        if request_body.is_some() && request_body_json.is_some() {
+            return Err(format!(
+                "json_engine {:?} cannot set both request_body and request_body_json",
+                config.name
+            ));
+        }
         Ok(Arc::new(Self {
             meta: EngineMeta::from_config(config, DEFAULTS),
             search_url,
             method: config.opt_str("method").unwrap_or("GET").to_string(),
-            request_body: config.opt_str("request_body").map(str::to_string),
+            request_body,
+            request_body_json,
             results_query: config
                 .opt_str("results_query")
                 .unwrap_or_default()
@@ -115,25 +145,33 @@ impl JsonEngine {
         }))
     }
 
-    fn template(&self, query: &Query, pageno: u32) -> String {
+    /// Query language after the configured `language_map` is applied.
+    fn language(&self, query: &Query) -> String {
         let language = locale_language(&query.locale);
         let language = if language == "all" {
             self.language_all.clone()
         } else {
             language.chars().take(2).collect::<String>()
         };
-        let language = self
-            .language_map
+        self.language_map
             .iter()
             .find(|(key, _)| key == &language)
             .map(|(_, value)| value.clone())
-            .unwrap_or(language);
-        let page_value = if pageno <= 1 && !self.send_page_num_on_first_page {
+            .unwrap_or(language)
+    }
+
+    /// Page value sent to the upstream API.
+    fn page_value(&self, pageno: u32) -> String {
+        if pageno <= 1 && !self.send_page_num_on_first_page {
             String::new()
         } else {
             ((pageno.saturating_sub(1)) * self.page_size + self.first_page_num).to_string()
-        };
-        let time_range = query
+        }
+    }
+
+    /// Time range value after the configured `time_range_map` is applied.
+    fn time_range_value(&self, query: &Query) -> String {
+        query
             .time_range
             .map(|range| range.as_str())
             .and_then(|range| {
@@ -142,7 +180,27 @@ impl JsonEngine {
                     .find(|(key, _)| key == range)
                     .map(|(_, value)| value.clone())
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    /// Time range for an API JSON body. Unlike the URL fragment, an unmapped
+    /// value falls back to the plain range name (`day`, `week`, ...).
+    fn body_time_range_value(&self, query: &Query) -> String {
+        let Some(range) = query.time_range else {
+            return String::new();
+        };
+        let raw = range.as_str();
+        self.time_range_map
+            .iter()
+            .find(|(key, _)| key == raw)
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| raw.to_string())
+    }
+
+    fn template(&self, query: &Query, pageno: u32) -> String {
+        let language = self.language(query);
+        let page_value = self.page_value(pageno);
+        let time_range = self.time_range_value(query);
         let time_range_output = if time_range.is_empty() {
             String::new()
         } else {
@@ -155,6 +213,19 @@ impl JsonEngine {
             .replace("{pageno}", &page_value)
             .replace("{time_range}", &time_range_output)
     }
+
+    /// Replacement values for JSON request body templates.
+    fn body_variables(&self, query: &Query, pageno: u32) -> Vec<(&'static str, String)> {
+        let language = self.language(query);
+        vec![
+            ("query", query.query_text()),
+            ("lang", language.clone()),
+            ("language", language),
+            ("pageno", self.page_value(pageno)),
+            ("page_size", self.page_size.to_string()),
+            ("time_range_value", self.body_time_range_value(query)),
+        ]
+    }
 }
 
 impl Engine for JsonEngine {
@@ -164,7 +235,13 @@ impl Engine for JsonEngine {
 
     fn build_request(&self, query: &Query, pageno: u32) -> Result<EngineRequest, EngineError> {
         let url = self.template(query, pageno);
-        let post = self.request_body.is_some() || self.method.eq_ignore_ascii_case("POST");
+        let json_body = self
+            .request_body_json
+            .as_ref()
+            .map(|template| render_json_template(template, &self.body_variables(query, pageno)));
+        let post = self.request_body_json.is_some()
+            || self.request_body.is_some()
+            || self.method.eq_ignore_ascii_case("POST");
         let mut request = if post {
             EngineRequest::post(url)
         } else {
@@ -176,7 +253,11 @@ impl Engine for JsonEngine {
         for (name, value) in &self.cookies {
             request = request.cookie(name, value);
         }
-        if let Some(body) = &self.request_body {
+        if let Some(body) = json_body {
+            request = request
+                .header("Content-Type", "application/json")
+                .json_body(body);
+        } else if let Some(body) = &self.request_body {
             let body = body.replace("{query}", &encode(&query.query_text()));
             request = request
                 .header("Content-Type", "application/x-www-form-urlencoded")
@@ -310,13 +391,15 @@ fn string_pairs(value: Option<&toml::Value>) -> Vec<(String, String)> {
 mod tests {
     use super::*;
     use crate::engine::EngineRegistry;
+    use crate::engine::Method;
+    use crate::query::TimeRange;
 
     const FIXTURE: &str = r#"{"documents": [
       {"mdn_url": "/en-US/docs/Web/API/Fetch_API", "title": "Fetch API", "summary": "The Fetch API."},
       {"mdn_url": "/en-US/docs/Web/JavaScript", "title": "JavaScript", "summary": "A language."}
     ]}"#;
 
-    fn engine() -> Arc<JsonEngine> {
+    fn config() -> EngineConfig {
         let mut config = EngineConfig::new("mdn", "json_engine", "mdn", &["it"]);
         config.search_url = Some(
             "https://developer.mozilla.org/api/v1/search?q={query}&page={pageno}&locale={language}"
@@ -343,7 +426,84 @@ mod tests {
         config
             .extra
             .insert("page_size".into(), toml::Value::Integer(10));
-        JsonEngine::from_config(&config).unwrap()
+        config
+    }
+
+    fn engine() -> Arc<JsonEngine> {
+        JsonEngine::from_config(&config()).unwrap()
+    }
+
+    fn json_body_config() -> EngineConfig {
+        let mut config = config();
+        config.search_url = Some("https://example.test/search".into());
+        let mut body = toml::Table::new();
+        body.insert("query".into(), toml::Value::String("{query}".into()));
+        body.insert("max_results".into(), toml::Value::Integer(5));
+        body.insert(
+            "time_range".into(),
+            toml::Value::String("{time_range_value}".into()),
+        );
+        body.insert("page".into(), toml::Value::String("{pageno}".into()));
+        let mut options = toml::Table::new();
+        options.insert("locale".into(), toml::Value::String("{language}".into()));
+        body.insert("options".into(), toml::Value::Table(options));
+        config
+            .extra
+            .insert("request_body_json".into(), toml::Value::Table(body));
+        config
+    }
+
+    #[test]
+    fn json_body_posts_the_rendered_escaped_document() {
+        let engine = JsonEngine::from_config(&json_body_config()).unwrap();
+        let mut query = Query::parse("rust", &EngineRegistry::default(), &[]);
+        query.user_query_parts = vec!["rust \"quoted\" café\nline {language}".into()];
+        query.locale = "en".into();
+        query.time_range = Some(TimeRange::Week);
+
+        let request = engine.build_request(&query, 2).unwrap();
+        assert_eq!(request.method, Method::Post);
+        assert!(request.form.is_empty());
+        assert_eq!(
+            request
+                .headers
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json")
+        );
+
+        let body = request.json.expect("JSON body");
+        assert_eq!(body["query"], "rust \"quoted\" café\nline {language}");
+        assert_eq!(body["max_results"], 5);
+        assert_eq!(body["time_range"], "week");
+        assert_eq!(body["page"], "11");
+        assert_eq!(body["options"]["locale"], "en");
+    }
+
+    #[test]
+    fn request_body_and_request_body_json_are_exclusive() {
+        let mut config = json_body_config();
+        config.extra.insert(
+            "request_body".into(),
+            toml::Value::String("q={query}".into()),
+        );
+        let error = JsonEngine::from_config(&config)
+            .err()
+            .expect("both body forms must be rejected");
+        assert!(error.contains("request_body_json"), "{error}");
+    }
+
+    #[test]
+    fn request_body_json_must_be_a_structured_document() {
+        let mut config = config();
+        config.extra.insert(
+            "request_body_json".into(),
+            toml::Value::String("{\"query\":\"{query}\"}".into()),
+        );
+        let error = JsonEngine::from_config(&config)
+            .err()
+            .expect("a string JSON body must be rejected");
+        assert!(error.contains("table or array"), "{error}");
     }
 
     #[test]

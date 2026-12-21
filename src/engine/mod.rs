@@ -4,7 +4,9 @@
 //! EngineResponse back into a list of EngineItems. Like upstream, both
 //! functions are synchronous; the network layer is asynchronous.
 
+pub mod mcp;
 pub mod state;
+pub mod template;
 pub mod util;
 pub mod xml;
 pub mod xpath;
