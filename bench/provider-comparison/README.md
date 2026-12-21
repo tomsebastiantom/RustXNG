@@ -52,5 +52,15 @@ the `upstreamErrors` field in `requests.jsonl` preserves the response's
 `unresponsive_engines` entries. The summary's `Errors` column counts request
 errors, while `Empty` counts successful responses with zero results.
 
+## Committed snapshots
+
+- `results/` is a four-query per-provider comparison from the initial harness.
+- `results-tuned/` is an eight-query default-selection run after the provider
+  order was tuned and the fork was synced with upstream main.
+
+Free-provider quotas and network conditions change, so treat these as dated
+snapshots rather than permanent rankings. Rerun the harness before changing the
+default order.
+
 Run the comparison again after changing provider order, relevance gates,
 weights or timeouts.

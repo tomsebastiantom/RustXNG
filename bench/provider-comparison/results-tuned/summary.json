@@ -1,5 +1,5 @@
 {
-  "startedAt": "2026-12-21T21:48:54.908Z",
+  "startedAt": "2026-12-21T22:11:56.519Z",
   "options": {
     "profile": "standard",
     "queries": "C:\\Workspace\\champ\\RustXNG\\bench\\provider-comparison\\queries.jsonl",
@@ -25,8 +25,8 @@
       "mrr": 0.7916666666666666,
       "empty": 0,
       "errors": 0,
-      "p50Ms": 585.4776000000002,
-      "p95Ms": 1590.6108,
+      "p50Ms": 356.09799999999996,
+      "p95Ms": 2450.2697,
       "avgResults": 5
     }
   }
