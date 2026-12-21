@@ -1,0 +1,33 @@
+{
+  "startedAt": "2026-12-21T21:48:54.908Z",
+  "options": {
+    "profile": "standard",
+    "queries": "C:\\Workspace\\champ\\RustXNG\\bench\\provider-comparison\\queries.jsonl",
+    "output": ".\\bench\\provider-comparison\\results-tuned",
+    "providers": "default",
+    "limit": 8,
+    "delayMs": 1200,
+    "language": "en",
+    "maxResults": 5,
+    "requestTimeoutMs": 30000,
+    "startupTimeoutMs": 60000,
+    "binary": ".\\target\\debug\\rustxng.exe",
+    "config": ".\\settings.search-fallback.toml",
+    "keyless": true
+  },
+  "queries": 8,
+  "metrics": {
+    "default": {
+      "requests": 8,
+      "hit1": 6,
+      "hit3": 7,
+      "hit5": 7,
+      "mrr": 0.7916666666666666,
+      "empty": 0,
+      "errors": 0,
+      "p50Ms": 585.4776000000002,
+      "p95Ms": 1590.6108,
+      "avgResults": 5
+    }
+  }
+}

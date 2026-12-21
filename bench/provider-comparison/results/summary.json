@@ -1,0 +1,129 @@
+{
+  "startedAt": "2026-12-21T21:46:27.932Z",
+  "options": {
+    "profile": "standard",
+    "queries": "C:\\Workspace\\champ\\RustXNG\\bench\\provider-comparison\\queries.jsonl",
+    "output": ".\\bench\\provider-comparison\\results",
+    "providers": "exa mcp,tavily,parallel mcp,firecrawl,keenable,anysearch,you,bing,default",
+    "limit": 4,
+    "delayMs": 1200,
+    "language": "en",
+    "maxResults": 5,
+    "requestTimeoutMs": 30000,
+    "startupTimeoutMs": 60000,
+    "binary": ".\\target\\debug\\rustxng.exe",
+    "config": ".\\settings.search-fallback.toml",
+    "keyless": true
+  },
+  "queries": 4,
+  "metrics": {
+    "exa mcp": {
+      "requests": 4,
+      "hit1": 0,
+      "hit3": 0,
+      "hit5": 0,
+      "mrr": 0,
+      "empty": 4,
+      "errors": 0,
+      "p50Ms": 21.541400000000067,
+      "p95Ms": 241.9971999999998,
+      "avgResults": 0
+    },
+    "tavily": {
+      "requests": 4,
+      "hit1": 0,
+      "hit3": 0,
+      "hit5": 0,
+      "mrr": 0,
+      "empty": 0,
+      "errors": 0,
+      "p50Ms": 121.78360000000066,
+      "p95Ms": 201.35260000000017,
+      "avgResults": 5
+    },
+    "parallel mcp": {
+      "requests": 4,
+      "hit1": 2,
+      "hit3": 4,
+      "hit5": 4,
+      "mrr": 0.75,
+      "empty": 0,
+      "errors": 0,
+      "p50Ms": 531.3444999999992,
+      "p95Ms": 735.2248,
+      "avgResults": 5
+    },
+    "firecrawl": {
+      "requests": 4,
+      "hit1": 2,
+      "hit3": 2,
+      "hit5": 2,
+      "mrr": 0.5,
+      "empty": 0,
+      "errors": 0,
+      "p50Ms": 195.06719999999768,
+      "p95Ms": 234.99259999999776,
+      "avgResults": 5
+    },
+    "keenable": {
+      "requests": 4,
+      "hit1": 4,
+      "hit3": 4,
+      "hit5": 4,
+      "mrr": 1,
+      "empty": 0,
+      "errors": 0,
+      "p50Ms": 446.97379999999976,
+      "p95Ms": 2140.271399999998,
+      "avgResults": 5
+    },
+    "anysearch": {
+      "requests": 4,
+      "hit1": 2,
+      "hit3": 2,
+      "hit5": 2,
+      "mrr": 0.5,
+      "empty": 0,
+      "errors": 0,
+      "p50Ms": 1808.6071999999986,
+      "p95Ms": 2586.568100000004,
+      "avgResults": 5
+    },
+    "you": {
+      "requests": 4,
+      "hit1": 4,
+      "hit3": 4,
+      "hit5": 4,
+      "mrr": 1,
+      "empty": 0,
+      "errors": 0,
+      "p50Ms": 169.0697,
+      "p95Ms": 267.23999999999796,
+      "avgResults": 5
+    },
+    "bing": {
+      "requests": 4,
+      "hit1": 1,
+      "hit3": 1,
+      "hit5": 1,
+      "mrr": 0.25,
+      "empty": 2,
+      "errors": 0,
+      "p50Ms": 312.57540000000154,
+      "p95Ms": 465.4170000000013,
+      "avgResults": 2.5
+    },
+    "default": {
+      "requests": 4,
+      "hit1": 0,
+      "hit3": 0,
+      "hit5": 0,
+      "mrr": 0,
+      "empty": 0,
+      "errors": 0,
+      "p50Ms": 141.53590000000258,
+      "p95Ms": 407.8755999999994,
+      "avgResults": 5
+    }
+  }
+}

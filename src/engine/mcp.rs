@@ -37,7 +37,7 @@ pub fn call_result(response: &EngineResponse) -> Result<Value, EngineError> {
             .and_then(Value::as_str)
             .unwrap_or("unknown MCP error");
         let code = error.get("code").and_then(Value::as_i64);
-        return Err(EngineError::Message(match code {
+        return Err(classify_message(match code {
             Some(code) => format!("MCP error {code}: {message}"),
             None => format!("MCP error: {message}"),
         }));
@@ -48,13 +48,39 @@ pub fn call_result(response: &EngineResponse) -> Result<Value, EngineError> {
         .ok_or_else(|| EngineError::Parse("MCP response has no result".into()))?;
     if result.get("isError").and_then(Value::as_bool) == Some(true) {
         let text = content_text(&result);
-        return Err(EngineError::Message(if text.is_empty() {
+        return Err(classify_message(if text.is_empty() {
             "MCP tool returned an error".into()
         } else {
             format!("MCP tool error: {text}")
         }));
     }
     Ok(result)
+}
+
+/// A provider can report quota or access problems inside a successful HTTP
+/// response. Map those tool messages onto the framework's engine outcomes so
+/// the normal cooldown/circuit behavior applies.
+fn classify_message(message: String) -> EngineError {
+    let lower = message.to_lowercase();
+    if lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("quota")
+        || lower.contains("usage limit")
+    {
+        return EngineError::TooManyRequests;
+    }
+    if lower.contains("captcha") {
+        return EngineError::Captcha;
+    }
+    if lower.contains("access denied")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("invalid api key")
+        || lower.contains("api key is required")
+    {
+        return EngineError::AccessDenied;
+    }
+    EngineError::Message(message)
 }
 
 /// Join every text content block in a `CallToolResult`.
@@ -193,5 +219,17 @@ data: \"result\":{\"content\":[{\"type\":\"text\",\"text\":\"one\"},{\"type\":\"
         );
         let error = call_result(&response).expect_err("tool error");
         assert!(matches!(error, EngineError::Message(message) if message.contains("bad query")));
+    }
+
+    #[test]
+    fn classifies_rate_limit_tool_errors() {
+        let tool_error = r#"{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"You have hit the free rate limit"}]}}"#;
+        let response = EngineResponse::new(
+            200,
+            "https://example.test/mcp",
+            tool_error.as_bytes().to_vec(),
+        );
+        let error = call_result(&response).expect_err("rate limit");
+        assert!(matches!(error, EngineError::TooManyRequests));
     }
 }

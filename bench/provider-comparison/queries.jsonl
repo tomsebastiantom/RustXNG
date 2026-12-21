@@ -1,0 +1,8 @@
+{"id":"react19","query":"React 19 release notes","language":"en","expected":["react.dev/blog/2024/12/05/react-19","github.com/facebook/react/releases/tag/v19.0.0"]}
+{"id":"tokio-tutorial","query":"Tokio tutorial","language":"en","expected":["tokio.rs/tokio/tutorial"]}
+{"id":"axum-docs","query":"Axum documentation","language":"en","expected":["docs.rs/axum/latest/axum"]}
+{"id":"serde-derive","query":"Serde derive documentation","language":"en","expected":["serde.rs/derive.html"]}
+{"id":"sqlite-json","query":"SQLite json_each documentation","language":"en","expected":["sqlite.org/json1.html"]}
+{"id":"k8s-pods","query":"Kubernetes pods documentation","language":"en","expected":["kubernetes.io/docs/concepts/workloads/pods/"]}
+{"id":"mdn-fetch","query":"MDN Fetch API","language":"en","expected":["developer.mozilla.org/en-US/docs/Web/API/Fetch_API"]}
+{"id":"postgres-date","query":"PostgreSQL date functions documentation","language":"en","expected":["postgresql.org/docs/current/functions-datetime.html"]}

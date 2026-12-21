@@ -15,15 +15,15 @@ staged_min_results = 1
 timeout_limit = 15.0
 engine_priority = [
   "exaapi",
-  "exa mcp",
-  "tavily",
   "parallel",
+  "you keyed",
+  "keenable",
+  "you",
   "parallel mcp",
   "firecrawl",
-  "keenable",
   "anysearch",
-  "you keyed",
-  "you",
+  "exa mcp",
+  "tavily",
   "bing",
 ]
 
