@@ -68,22 +68,6 @@ fn magnet_link(name: &str, info_hash: &str) -> Option<String> {
     ))
 }
 
-fn is_http(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
-/// Upstream's humanize_bytes (base 1024, two decimals).
-fn humanize_bytes(mut size: f64) -> String {
-    const SUFFIX: [&str; 5] = ["B ", "KB", "MB", "GB", "TB"];
-    let mut position = 0usize;
-    while size > 1024.0 && position < SUFFIX.len() {
-        position += 1;
-        size /= 1024.0;
-    }
-    let position = position.min(SUFFIX.len() - 1);
-    format!("{size:.2} {}", SUFFIX[position])
-}
-
 impl Piratebay {
     pub fn from_config(config: &EngineConfig) -> Result<Arc<Self>, String> {
         Ok(Arc::new(Self {
@@ -125,7 +109,7 @@ impl Engine for Piratebay {
             let name = json_str(item, "name");
             let id = json_str(item, "id");
             let url = format!("{}/description.php?id={}", site_base(&self.meta), id);
-            if name.is_empty() || id.is_empty() || !is_http(&url) {
+            if name.is_empty() || id.is_empty() || !is_http_url(&url) {
                 continue;
             }
             let seeders = json_str(item, "seeders");

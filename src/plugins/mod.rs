@@ -6,10 +6,7 @@
 //! `self_info`, `time_zone`, `calculator`, `hash_plugin` and
 //! `oa_doi_rewrite`.
 
-pub mod ahmia_filter;
 pub mod builtin;
-pub mod infinite_scroll;
-pub mod tor_check;
 pub mod unit_converter;
 
 use std::collections::{BTreeMap, BTreeSet};

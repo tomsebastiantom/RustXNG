@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 
 use futures::Stream;
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::{CancelHandle, ResearchBudget, ResearchOptions, ResearchReport, execute};
 use crate::aggregator::Searcher;
@@ -104,11 +104,18 @@ impl EventSink {
     }
 }
 
+/// Resolves once shutdown is signalled; never if the sender is gone unsignalled.
+pub(crate) async fn shutdown_requested(mut signal: watch::Receiver<bool>) {
+    if signal.wait_for(|stop| *stop).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// The events of a background run. Dropping the stream cancels the run.
 #[derive(Debug)]
 pub struct ResearchStream {
     events: mpsc::Receiver<ResearchEvent>,
-    cancel: CancelHandle,
+    cancel: Arc<CancelHandle>,
 }
 
 impl ResearchStream {
@@ -119,6 +126,17 @@ impl ResearchStream {
         options: ResearchOptions,
         slot: S,
     ) -> Self {
+        Self::spawn_until(searcher, options, slot, watch::channel(false).1)
+    }
+
+    /// Like [`Self::spawn`], but `shutdown` cancels the run, which still ends
+    /// with its `done` event.
+    pub fn spawn_until<S: Send + 'static>(
+        searcher: Arc<Searcher>,
+        options: ResearchOptions,
+        slot: S,
+        shutdown: watch::Receiver<bool>,
+    ) -> Self {
         let (sender, events) = mpsc::channel(EVENT_BUFFER + 1);
         // Progress cannot occupy the terminal event's slot.
         let terminal = sender
@@ -126,9 +144,18 @@ impl ResearchStream {
             .try_reserve_owned()
             .expect("new event channel");
         let (cancel, token) = CancelHandle::new();
+        let cancel = Arc::new(cancel);
+        let canceller = cancel.clone();
         tokio::spawn(async move {
             let sink = EventSink::new(sender);
-            let report = execute(&searcher, &options, token, sink).await;
+            let mut run = std::pin::pin!(execute(&searcher, &options, token, sink));
+            let report = tokio::select! {
+                report = &mut run => report,
+                () = shutdown_requested(shutdown) => {
+                    canceller.cancel();
+                    run.await
+                }
+            };
             drop(slot);
             let done = ResearchEvent::Done {
                 report: Box::new(report),

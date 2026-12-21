@@ -29,6 +29,27 @@ const USER_AGENT_VERSIONS: &[&str] = &["157.0", "156.0", "155.0", "154.0"];
 const USER_AGENT_TEMPLATE: &str =
     "Mozilla/5.0 ({os}; rv:{version}) Gecko/20100101 Firefox/{version}";
 
+#[derive(Debug)]
+pub(crate) enum CappedReadError {
+    Transport(reqwest::Error),
+    TooLarge,
+}
+
+/// Limits decoded bytes independently of the advertised content length.
+pub(crate) async fn read_capped_body(
+    response: &mut reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CappedReadError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(CappedReadError::Transport)? {
+        if chunk.len() > max_bytes - body.len() {
+            return Err(CappedReadError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkError {
     #[error("request timed out")]
@@ -79,6 +100,7 @@ pub fn classify_status(status: u16, body: &str) -> FailureKind {
 /// The HTTP client used by every engine.
 pub struct Network {
     client: reqwest::Client,
+    credentialed_client: reqwest::Client,
     /// Direct-only client for third-party media; no engine host exemptions.
     media_client: reqwest::Client,
     media_proxy_blocked: bool,
@@ -181,8 +203,8 @@ impl Resolve for SharedResolver {
 ///
 /// Those names are trusted configuration: a self-hosted engine may answer
 /// with a private address. Only enabled engines qualify, and only the host
-/// is kept. Redirects, result URLs, media and MCP reads never consult this
-/// list; a redirect that crosses origins to one of these hosts is refused.
+/// is kept. The exemption is limited to initial engine requests and
+/// same-origin engine redirects.
 fn configured_engine_hosts(settings: &Settings) -> Vec<String> {
     let mut hosts: Vec<String> = Vec::new();
     for engine in settings.enabled_engines() {
@@ -213,14 +235,64 @@ fn configured_engine_hosts(settings: &Settings) -> Vec<String> {
     hosts
 }
 
+fn credential_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "appid" | "app_id" | "authtoken" | "accesstoken"
+    ) || name.split(['-', '_']).any(|part| {
+        matches!(
+            part,
+            "auth"
+                | "authorization"
+                | "cookie"
+                | "token"
+                | "secret"
+                | "password"
+                | "key"
+                | "apikey"
+                | "signature"
+                | "credential"
+                | "credentials"
+        )
+    })
+}
+
+pub(crate) fn url_has_credentials(url: &reqwest::Url) -> bool {
+    !url.username().is_empty()
+        || url.password().is_some()
+        || url.query_pairs().any(|(name, _)| credential_name(&name))
+}
+
+fn has_credentials(request: &EngineRequest, url: &reqwest::Url) -> bool {
+    url_has_credentials(url)
+        || !request.cookies.is_empty()
+        || request
+            .headers
+            .iter()
+            .any(|(name, value)| value.is_sensitive() || credential_name(name.as_str()))
+        || request.form.iter().any(|(name, _)| credential_name(name))
+        || request
+            .json
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|fields| fields.keys().any(|name| credential_name(name)))
+}
+
 fn engine_redirect_policy(
     max_redirects: usize,
     direct: Option<Arc<Matcher>>,
     engine_hosts: Arc<std::collections::BTreeSet<String>>,
+    credentialed: bool,
 ) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= max_redirects {
             return attempt.error("too many redirects");
+        }
+        if (credentialed || attempt.previous().iter().any(url_has_credentials))
+            && !is_same_origin(attempt.previous().last(), attempt.url())
+        {
+            return attempt.error("credentialed requests require same-origin redirects");
         }
         // A redirect must never switch from a NO_PROXY route to a
         // destination that requires a proxy on the direct client.
@@ -242,7 +314,7 @@ fn engine_redirect_policy(
 /// Concurrent media reads allowed in one process.
 ///
 /// Every media response is buffered in memory (up to 8 MiB for an image), so
-/// an unbounded fan-out from `/image_proxy` or `/favicon_proxy` is a memory and
+/// an unbounded fan-out from `/image_proxy` is a memory and
 /// upstream-load amplifier. Four keeps the worst case near 32 MiB.
 const MAX_CONCURRENT_MEDIA: usize = 4;
 
@@ -276,6 +348,50 @@ fn configured_proxy(scheme: &str, address: &str) -> Result<reqwest::Proxy, Netwo
     .map_err(|error| NetworkError::Build(error.to_string()))
 }
 
+/// When a fetch has to finish.
+struct FetchDeadline {
+    /// End of the fetch budget; time spent on the cache is credited back.
+    at: tokio::time::Instant,
+    /// The caller's own deadline, which no credit may move.
+    limit: Option<tokio::time::Instant>,
+}
+
+impl FetchDeadline {
+    fn new(timeout: Duration, limit: Option<tokio::time::Instant>) -> Self {
+        let mut deadline = Self {
+            at: tokio::time::Instant::now(),
+            limit,
+        };
+        deadline.extend(timeout);
+        deadline
+    }
+
+    fn extend(&mut self, credit: Duration) {
+        self.at = self.capped(self.at + credit);
+    }
+
+    fn capped(&self, at: tokio::time::Instant) -> tokio::time::Instant {
+        self.limit.map_or(at, |limit| at.min(limit))
+    }
+
+    /// Awaits a self-bounded cache operation without charging the fetch budget.
+    ///
+    /// `None` means the cache used up half the time left before the caller's
+    /// deadline; the rest stays available to the origin.
+    async fn cache<T>(&mut self, operation: impl std::future::Future<Output = T>) -> Option<T> {
+        let started = tokio::time::Instant::now();
+        let value = match self.limit {
+            Some(limit) => {
+                let share = limit.saturating_duration_since(started) / 2;
+                tokio::time::timeout(share, operation).await.ok()
+            }
+            None => Some(operation.await),
+        };
+        self.extend(started.elapsed());
+        value
+    }
+}
+
 /// Build a client from the outgoing settings, optionally through another proxy.
 fn build_client(
     outgoing: &crate::settings::Outgoing,
@@ -285,13 +401,18 @@ fn build_client(
 ) -> Result<reqwest::Client, NetworkError> {
     let mut builder = reqwest::Client::builder()
         .redirect(redirects)
+        .referer(false)
         .timeout(Duration::from_secs_f64(
             outgoing.max_request_timeout.max(1.0),
         ))
         .connect_timeout(Duration::from_secs_f64(
             (outgoing.request_timeout / 2.0).clamp(1.0, 5.0),
         ))
-        .pool_max_idle_per_host(outgoing.pool_maxsize)
+        .pool_max_idle_per_host(outgoing.pool_connections)
+        .pool_idle_timeout(
+            Duration::try_from_secs_f64(outgoing.keepalive_expiry)
+                .map_err(|_| NetworkError::Build("invalid outgoing.keepalive_expiry".into()))?,
+        )
         .danger_accept_invalid_certs(!outgoing.verify)
         .user_agent(default_user_agent());
     if let Some(path) = &outgoing.ca_bundle {
@@ -356,20 +477,26 @@ impl Network {
         let resolver = crate::fetch::validated_resolver(hosts.clone());
         let engine_hosts = Arc::new(hosts.into_iter().collect::<std::collections::BTreeSet<_>>());
         let system_proxy = Arc::new(Matcher::from_system());
-        let client = build_client(
-            outgoing,
-            None,
-            engine_redirect_policy(
-                outgoing.max_redirects,
-                outgoing.proxies.is_empty().then(|| system_proxy.clone()),
-                engine_hosts.clone(),
-            ),
-            Some(resolver),
-        )?;
+        let build_direct = |credentialed| {
+            build_client(
+                outgoing,
+                None,
+                engine_redirect_policy(
+                    outgoing.max_redirects,
+                    outgoing.proxies.is_empty().then(|| system_proxy.clone()),
+                    engine_hosts.clone(),
+                    credentialed,
+                ),
+                Some(resolver.clone()),
+            )
+        };
+        let client = build_direct(false)?;
+        let credentialed_client = build_direct(true)?;
         let (media_client, media_proxy_blocked) =
             crate::fetch::public_client(outgoing, &[]).map_err(NetworkError::Build)?;
         Ok(Self {
             client,
+            credentialed_client,
             system_proxy,
             engine_hosts,
             media_client,
@@ -452,8 +579,12 @@ impl Network {
     /// Pick the route before DNS. Only a client pinned to a single proxy
     /// may resolve a private proxy name. A direct request to that same name
     /// still uses the validating resolver.
-    fn client_for(&self, url: &str, proxy: Option<&str>) -> Result<reqwest::Client, NetworkError> {
-        let url = reqwest::Url::parse(url).map_err(|err| NetworkError::Build(err.to_string()))?;
+    fn client_for(
+        &self,
+        url: &reqwest::Url,
+        proxy: Option<&str>,
+        credentialed: bool,
+    ) -> Result<reqwest::Client, NetworkError> {
         let explicit = proxy
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -471,7 +602,7 @@ impl Network {
             });
         }
         if self.outgoing.proxies.is_empty() {
-            if let Some(route) = self.system_proxy.intercept(&proxy_destination(&url)?) {
+            if let Some(route) = self.system_proxy.intercept(&proxy_destination(url)?) {
                 return self.proxy_client(ProxyKey::System(url.scheme().into()), || {
                     let proxy = configured_proxy("all", &route.uri().to_string())?;
                     Ok(if let Some(header) = route.basic_auth() {
@@ -484,7 +615,11 @@ impl Network {
                 });
             }
         }
-        Ok(self.client.clone())
+        Ok(if credentialed {
+            self.credentialed_client.clone()
+        } else {
+            self.client.clone()
+        })
     }
 
     fn proxy_client(
@@ -501,7 +636,12 @@ impl Network {
         let client = build_client(
             &self.outgoing,
             Some(configured),
-            engine_redirect_policy(self.outgoing.max_redirects, None, self.engine_hosts.clone()),
+            engine_redirect_policy(
+                self.outgoing.max_redirects,
+                None,
+                self.engine_hosts.clone(),
+                false,
+            ),
             None,
         )?;
         if let Ok(mut cache) = self.proxied.lock() {
@@ -554,12 +694,34 @@ impl Network {
         cache: Option<&Cache>,
         proxy: Option<&str>,
     ) -> Result<EngineResponse, NetworkError> {
+        let deadline = FetchDeadline::new(timeout, None);
         self.fetch_inner(
             request,
-            timeout,
+            deadline,
             cache,
             proxy,
-            Some(ENGINE_MAX_BODY_BYTES),
+            ENGINE_MAX_BODY_BYTES,
+            false,
+        )
+        .await
+    }
+
+    /// Like [`Self::fetch`], but everything, cache included, ends by `limit`.
+    pub(crate) async fn fetch_before(
+        &self,
+        request: EngineRequest,
+        timeout: Duration,
+        limit: std::time::Instant,
+        cache: Option<&Cache>,
+        proxy: Option<&str>,
+    ) -> Result<EngineResponse, NetworkError> {
+        let deadline = FetchDeadline::new(timeout, Some(limit.into()));
+        self.fetch_inner(
+            request,
+            deadline,
+            cache,
+            proxy,
+            ENGINE_MAX_BODY_BYTES,
             false,
         )
         .await
@@ -572,28 +734,29 @@ impl Network {
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<EngineResponse, NetworkError> {
-        self.fetch_inner(request, timeout, None, None, Some(max_bytes), true)
+        let deadline = FetchDeadline::new(timeout, None);
+        self.fetch_inner(request, deadline, None, None, max_bytes, true)
             .await
     }
 
     async fn fetch_inner(
         &self,
         request: EngineRequest,
-        timeout: Duration,
+        mut deadline: FetchDeadline,
         cache: Option<&Cache>,
         proxy: Option<&str>,
-        max_bytes: Option<usize>,
+        max_bytes: usize,
         media: bool,
     ) -> Result<EngineResponse, NetworkError> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let url = reqwest::Url::parse(&request.url)
+            .map_err(|error| NetworkError::Build(error.to_string()))?;
+        let host = url.host_str().unwrap_or_default();
         let (client, media_slot) = if media {
             if self.media_proxy_blocked {
                 return Err(NetworkError::Build(
                     "media reads require direct connections; configured proxies cannot validate destinations".into(),
                 ));
             }
-            let url = reqwest::Url::parse(&request.url)
-                .map_err(|error| NetworkError::Build(error.to_string()))?;
             if !crate::fetch::is_fetchable(&url) {
                 return Err(NetworkError::Build(
                     "only public http(s) media can be fetched".into(),
@@ -601,13 +764,27 @@ impl Network {
             }
             // Bound the concurrent buffered bodies; the permit is released
             // when this request finishes or its deadline expires.
-            let slot = tokio::time::timeout_at(deadline, self.media_slots.clone().acquire_owned())
-                .await
-                .map_err(|_| NetworkError::Timeout)?
-                .map_err(|_| NetworkError::Build("media fetch slots are closed".into()))?;
+            let slot =
+                tokio::time::timeout_at(deadline.at, self.media_slots.clone().acquire_owned())
+                    .await
+                    .map_err(|_| NetworkError::Timeout)?
+                    .map_err(|_| NetworkError::Build("media fetch slots are closed".into()))?;
             (self.media_client.clone(), Some(slot))
         } else {
-            (self.client_for(&request.url, proxy)?, None)
+            let configured = self
+                .engine_hosts
+                .contains(&host.trim_end_matches('.').to_ascii_lowercase());
+            if !matches!(url.scheme(), "http" | "https")
+                || (!configured && !crate::fetch::is_fetchable(&url))
+            {
+                return Err(NetworkError::Build(
+                    "engine destination is not allowed".into(),
+                ));
+            }
+            (
+                self.client_for(&url, proxy, has_credentials(&request, &url))?,
+                None,
+            )
         };
         let _media_slot = media_slot;
         let cache_key = cache
@@ -615,34 +792,54 @@ impl Network {
             .transpose()?;
         // The fast path needs no request lock. On a miss, only one caller for
         // this cache and full request identity contacts the origin at a time.
-        let (_request_guard, mut stale) =
-            if let (Some(cache), Some(key)) = (cache, cache_key.as_deref()) {
-                if let Some(cached) = tokio::time::timeout_at(deadline, cache.get(key))
-                    .await
-                    .map_err(|_| NetworkError::Timeout)?
-                {
-                    return Ok(cached_response(cached));
-                }
-                let guard = tokio::time::timeout_at(deadline, cache.request_lock(key).lock_owned())
-                    .await
-                    .map_err(|_| NetworkError::Timeout)?;
-                // A previous caller may have populated the cache while we waited.
-                if let Some(cached) = tokio::time::timeout_at(deadline, cache.get(key))
-                    .await
-                    .map_err(|_| NetworkError::Timeout)?
-                {
-                    debug!(url = %request.url, "cache hit");
-                    return Ok(cached_response(cached));
-                }
-                // An expired entry is still stored: its validators let the
-                // origin answer 304 instead of resending the whole body.
-                let stale = tokio::time::timeout_at(deadline, cache.get_with_stale(key))
-                    .await
-                    .map_err(|_| NetworkError::Timeout)?;
-                (Some(guard), stale)
-            } else {
-                (None, None)
-            };
+        // Cache time is credited back: a slow cache must not fail an engine.
+        let mut cache_request = cache.zip(cache_key.as_deref());
+        if let Some((cache, key)) = cache_request {
+            match deadline.cache(cache.get(key)).await {
+                Some(Some(cached)) => return Ok(cached_response(cached)),
+                Some(None) => {}
+                // A stalled cache would only take more of the origin's time.
+                None => cache_request = None,
+            }
+        }
+        let request_lock = cache_request.map(|(cache, key)| cache.request_lock(key));
+        let (_request_guard, mut stale) = if let (Some((cache, key)), Some(lock)) =
+            (cache_request, &request_lock)
+        {
+            let waiting_since = tokio::time::Instant::now();
+            let cache_wait_before = lock.cache_wait();
+            let allowance = cache.request_cache_allowance();
+            let guard = tokio::time::timeout_at(
+                deadline.capped(deadline.at + allowance),
+                lock.mutex.lock(),
+            )
+            .await
+            .map_err(|_| NetworkError::Timeout)?;
+            deadline.extend(
+                lock.cache_wait()
+                    .saturating_sub(cache_wait_before)
+                    .min(waiting_since.elapsed())
+                    .min(allowance),
+            );
+            if tokio::time::Instant::now() >= deadline.at {
+                return Err(NetworkError::Timeout);
+            }
+            // A previous caller may have populated the cache while we waited.
+            if let Some(Some(cached)) = deadline.cache(lock.track_cache_wait(cache.get(key))).await
+            {
+                debug!(%host, "cache hit");
+                return Ok(cached_response(cached));
+            }
+            // An expired entry is still stored: its validators let the
+            // origin answer 304 instead of resending the whole body.
+            let stale = deadline
+                .cache(lock.track_cache_wait(cache.get_with_stale(key)))
+                .await
+                .flatten();
+            (Some(guard), stale)
+        } else {
+            (None, None)
+        };
         // Only GET requests are revalidated; POST results are refetched.
         let mut revalidation = if request.method == Method::Get {
             stale.as_ref().and_then(Revalidation::from_stale)
@@ -653,12 +850,14 @@ impl Network {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = deadline
+                .at
+                .saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(NetworkError::Timeout);
             }
             let outcome = match tokio::time::timeout_at(
-                deadline,
+                deadline.at,
                 self.send(
                     client.clone(),
                     &request,
@@ -682,42 +881,31 @@ impl Network {
                                 revalidation = None;
                                 continue;
                             }
-                            if let (Some(cache), Some(key)) = (cache, cache_key.as_deref()) {
-                                if tokio::time::timeout_at(deadline, cache.refresh(key))
-                                    .await
-                                    .is_err()
-                                {
-                                    debug!(url = %request.url, "cache refresh timed out");
-                                }
+                            if let (Some((cache, key)), Some(lock)) = (cache_request, &request_lock)
+                            {
+                                deadline
+                                    .cache(lock.track_cache_wait(cache.refresh(key)))
+                                    .await;
                             }
-                            debug!(url = %request.url, "304 not modified, reusing cached response");
+                            debug!(%host, "304 not modified, reusing cached response");
                             return Ok(cached_response(stale));
                         }
                     }
-                    if let (Some(cache), Some(key)) = (cache, cache_key.as_deref()) {
-                        if response.status == 200
-                            && !response.body.is_empty()
-                            && tokio::time::timeout_at(
-                                deadline,
-                                cache.set(
-                                    key,
-                                    CachedResponse {
-                                        status: response.status,
-                                        final_url: response.final_url.clone(),
-                                        headers: response.headers.clone(),
-                                        body: std::sync::Arc::new(response.body.clone()),
-                                        etag: validator(&response.headers, "etag"),
-                                        last_modified: validator(
-                                            &response.headers,
-                                            "last-modified",
-                                        ),
-                                    },
-                                ),
-                            )
-                            .await
-                            .is_err()
-                        {
-                            debug!(url = %request.url, "cache write timed out");
+                    if let (Some((cache, key)), Some(lock)) = (cache_request, &request_lock) {
+                        if response.status == 200 && !response.body.is_empty() {
+                            let entry = CachedResponse {
+                                status: response.status,
+                                final_url: response.final_url.clone(),
+                                headers: std::sync::Arc::new(response.headers.clone()),
+                                body: std::sync::Arc::clone(&response.body),
+                                etag: validator(&response.headers, "etag"),
+                                last_modified: validator(&response.headers, "last-modified"),
+                            };
+                            // The response is complete: a slow write only
+                            // loses the entry, never the answer.
+                            deadline
+                                .cache(lock.track_cache_wait(cache.set(key, entry)))
+                                .await;
                         }
                     }
                     // A 429 usually clears within a second. Retrying once keeps
@@ -728,8 +916,8 @@ impl Network {
                         // 上流の制限を回避するためではなく、指示された時間だけ待つ。
                         let backoff = parse_retry_after(&response.headers)
                             .unwrap_or(Duration::from_millis(700));
-                        if tokio::time::Instant::now() + backoff < deadline {
-                            debug!(url = %request.url, ?backoff, "rate limited, retrying after Retry-After pause");
+                        if tokio::time::Instant::now() + backoff < deadline.at {
+                            debug!(%host, ?backoff, "rate limited, retrying after Retry-After pause");
                             tokio::time::sleep(backoff).await;
                             continue;
                         }
@@ -752,10 +940,10 @@ impl Network {
                         return Err(error);
                     }
                     let backoff = Duration::from_millis(250 * attempt as u64);
-                    if tokio::time::Instant::now() + backoff >= deadline {
+                    if tokio::time::Instant::now() + backoff >= deadline.at {
                         return Err(error);
                     }
-                    debug!(url = %request.url, %error, "retrying request");
+                    debug!(%host, %error, "retrying request");
                     tokio::time::sleep(backoff).await;
                 }
                 Err(error) => return Err(error),
@@ -768,7 +956,7 @@ impl Network {
         client: reqwest::Client,
         request: &EngineRequest,
         timeout: Duration,
-        max_bytes: Option<usize>,
+        max_bytes: usize,
         revalidation: Option<&Revalidation>,
     ) -> Result<EngineResponse, NetworkError> {
         let method = match request.method {
@@ -824,7 +1012,7 @@ impl Network {
                 if error.is_timeout() {
                     NetworkError::Timeout
                 } else {
-                    NetworkError::Transport(error.to_string())
+                    NetworkError::Transport(error.without_url().to_string())
                 }
             })?;
             let status = response.status().as_u16();
@@ -835,31 +1023,20 @@ impl Network {
                     headers.insert(name.as_str().to_lowercase(), value.to_string());
                 }
             }
-            let body = if let Some(limit) = max_bytes {
-                let mut body = Vec::new();
-                while let Some(chunk) = response
-                    .chunk()
+            let body =
+                read_capped_body(&mut response, max_bytes)
                     .await
-                    .map_err(|error| NetworkError::Transport(error.to_string()))?
-                {
-                    if chunk.len() > limit - body.len() {
-                        return Err(NetworkError::TooLarge(limit));
-                    }
-                    body.extend_from_slice(&chunk);
-                }
-                body
-            } else {
-                response
-                    .bytes()
-                    .await
-                    .map_err(|error| NetworkError::Transport(error.to_string()))?
-                    .to_vec()
-            };
+                    .map_err(|error| match error {
+                        CappedReadError::Transport(error) => {
+                            NetworkError::Transport(error.without_url().to_string())
+                        }
+                        CappedReadError::TooLarge => NetworkError::TooLarge(max_bytes),
+                    })?;
             Ok(EngineResponse {
                 status,
                 final_url,
                 headers,
-                body,
+                body: std::sync::Arc::new(body),
             })
         };
 
@@ -874,8 +1051,11 @@ fn cached_response(cached: CachedResponse) -> EngineResponse {
     EngineResponse {
         status: cached.status,
         final_url: cached.final_url,
-        headers: cached.headers,
-        body: cached.body.as_ref().clone(),
+        // The cache keeps another handle, so unwrapping only helps once the
+        // entry was evicted; otherwise this is the one owned copy a hit pays.
+        headers: std::sync::Arc::try_unwrap(cached.headers)
+            .unwrap_or_else(|shared| (*shared).clone()),
+        body: cached.body,
     }
 }
 
@@ -944,12 +1124,7 @@ fn request_cache_key(request: &EngineRequest, proxy: Option<&str>) -> Result<Str
         proxy.map(str::trim),
     ))
     .map_err(|error| NetworkError::Build(error.to_string()))?;
-    use std::fmt::Write;
-    let mut key = String::with_capacity(64);
-    for byte in Sha256::digest(identity) {
-        write!(&mut key, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    Ok(key)
+    Ok(crate::engine::util::hex_encode(&Sha256::digest(identity)))
 }
 
 fn is_retryable(error: &NetworkError) -> bool {
@@ -975,6 +1150,7 @@ const DOCUMENTED_API_SUFFIXES: &[&str] = &[
     "wikivoyage.org",
     "wiktionary.org",
     "api.github.com",
+    "api.context.dev",
     "crates.io",
     "pypi.org",
     "registry.npmjs.org",
@@ -995,6 +1171,10 @@ const DOCUMENTED_API_SUFFIXES: &[&str] = &[
     "qiita.com",
     "hn.algolia.com",
     "www.ebi.ac.uk",
+    "eutils.ncbi.nlm.nih.gov",
+    "laws.e-gov.go.jp",
+    "hex.pm",
+    "rubygems.org",
 ];
 
 /// Whether the URL points at a host with a published API policy.
@@ -1048,6 +1228,149 @@ fn build_user_agents() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Bytes;
+    use futures::StreamExt;
+    use http_body_util::{BodyStream, Full, StreamBody};
+
+    fn split_response() -> reqwest::Response {
+        let first = BodyStream::new(Full::new(Bytes::from_static(b"abc")));
+        let last = BodyStream::new(Full::new(Bytes::from_static(b"d")));
+        let body = reqwest::Body::wrap(StreamBody::new(first.chain(last)));
+        axum::http::Response::new(body).into()
+    }
+
+    #[tokio::test]
+    async fn capped_read_accepts_exact_limit_across_chunks() {
+        assert_eq!(
+            read_capped_body(&mut split_response(), 4).await.unwrap(),
+            b"abcd"
+        );
+    }
+
+    #[tokio::test]
+    async fn capped_read_rejects_one_extra_byte_in_a_later_chunk() {
+        assert!(matches!(
+            read_capped_body(&mut split_response(), 3).await,
+            Err(CappedReadError::TooLarge)
+        ));
+    }
+
+    fn network_for_test_engine(url: &str) -> Network {
+        let mut settings = Settings::defaults();
+        let mut engine = crate::settings::EngineConfig::new("fixture", "mwmbl", "", &["general"]);
+        engine.base_url = Some(url.into());
+        settings.engines = vec![engine];
+        Network::from_settings(&settings).unwrap()
+    }
+
+    #[tokio::test]
+    async fn unrelated_valkey_failures_do_not_extend_an_origin_deadline() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", origin.local_addr().unwrap());
+        let network = network_for_test_engine(&url);
+        let request = EngineRequest::get(&url);
+        let key = request_cache_key(&request, None).unwrap();
+
+        let redis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cache = Cache::valkey(
+            &format!("redis://{}", redis.local_addr().unwrap()),
+            Duration::from_secs(60),
+        );
+        let (missed, miss) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = redis.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            for _ in 0..5 {
+                reader.read_until(b'\n', &mut Vec::new()).await.unwrap();
+            }
+            reader.get_mut().write_all(b"$-1\r\n").await.unwrap();
+            missed.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let lock = cache.request_lock(&key);
+        let guard = lock.mutex.lock().await;
+        let (result, ()) = tokio::join!(
+            network.fetch(request, Duration::from_millis(160), Some(&cache), None),
+            async {
+                miss.await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert!(cache.get("unrelated").await.is_none());
+                assert_eq!(cache.stats().error, 1);
+                drop(guard);
+            },
+        );
+        server.abort();
+        assert!(matches!(result, Err(NetworkError::Timeout)));
+        assert_eq!(
+            cache.stats().error,
+            1,
+            "the waiter must not start more cache commands"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_cache_never_moves_the_callers_deadline() {
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", origin.local_addr().unwrap());
+        // Accepts and never answers, like the cache below.
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cache_url = format!("redis://{}", stalled.local_addr().unwrap());
+        let network = network_for_test_engine(&url);
+
+        let cache = Cache::valkey(&cache_url, Duration::from_secs(60));
+        let limit = Duration::from_millis(100);
+        let started = std::time::Instant::now();
+        let request = EngineRequest::get(&url);
+        let result = network
+            .fetch_before(
+                request.clone(),
+                Duration::from_secs(5),
+                started + limit,
+                Some(&cache),
+                None,
+            )
+            .await;
+        assert!(matches!(result, Err(NetworkError::Timeout)), "{result:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "{:?}",
+            started.elapsed()
+        );
+
+        // With an origin that answers, the cache leaves it enough time.
+        let server = tokio::spawn(async move {
+            let app = axum::Router::new().route("/", axum::routing::get(|| async { "fresh" }));
+            axum::serve(origin, app).await.unwrap();
+        });
+        let cache = Cache::valkey(&cache_url, Duration::from_secs(60));
+        let started = std::time::Instant::now();
+        let response = network
+            .fetch_before(
+                request,
+                Duration::from_secs(5),
+                started + Duration::from_millis(400),
+                Some(&cache),
+                None,
+            )
+            .await;
+        server.abort();
+        assert_eq!(response.unwrap().text(), "fresh");
+        assert!(started.elapsed() < Duration::from_millis(400));
+    }
+
+    #[test]
+    fn authentication_fields_are_recognised_without_matching_search_filters() {
+        let url = reqwest::Url::parse("https://example.com/search?author=rust").unwrap();
+        assert!(!has_credentials(&EngineRequest::get(url.as_str()), &url));
+        let authenticated = EngineRequest::get(url.as_str()).header("X-Auth-Token", "fixture");
+        assert!(has_credentials(&authenticated, &url));
+
+        let keyed = reqwest::Url::parse("https://example.com/search?api%5Fkey=fixture").unwrap();
+        assert!(url_has_credentials(&keyed));
+    }
 
     #[tokio::test]
     async fn invalid_engine_proxy_does_not_contact_origin() {
@@ -1063,8 +1386,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let mut network = Network::from_settings(&Settings::defaults()).unwrap();
-        network.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let network = network_for_test_engine(&url);
 
         let result = network
             .fetch(
@@ -1076,7 +1398,11 @@ mod tests {
             .await;
         assert!(matches!(result, Err(NetworkError::Build(_))));
         assert!(matches!(
-            network.client_for("http://example.invalid/", Some("ftp://localhost:9000")),
+            network.client_for(
+                &reqwest::Url::parse("http://example.invalid/").unwrap(),
+                Some("ftp://localhost:9000"),
+                false
+            ),
             Err(NetworkError::Build(_))
         ));
         server.abort();
@@ -1175,7 +1501,7 @@ mod tests {
             )
             .await;
         server.abort();
-        assert!(matches!(direct, Err(NetworkError::Transport(_))));
+        assert!(matches!(direct, Err(NetworkError::Build(_))));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
@@ -1203,7 +1529,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let network = Network::from_settings(&Settings::defaults()).unwrap();
+        let network = network_for_test_engine(&url);
         let cache = Cache::default();
 
         for (safe, language, form, expected) in [
@@ -1322,9 +1648,8 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let url = format!("{base}/feed");
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let mut settings = Settings::defaults();
-        settings.outgoing.retries = 0;
-        let network = Network::from_settings(&settings).unwrap();
+        let mut network = network_for_test_engine(&url);
+        network.retries = 0;
         let cache = Cache::memory(Duration::from_millis(250), 8 * 1024 * 1024);
         let fetch = || {
             network.fetch(
@@ -1396,7 +1721,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let network = Network::from_settings(&Settings::defaults()).unwrap();
+        let network = network_for_test_engine(&url);
         let cache = Cache::memory(Duration::from_millis(250), 8 * 1024 * 1024);
 
         let first = network
@@ -1470,7 +1795,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let network = Network::from_settings(&Settings::defaults()).unwrap();
+        let network = network_for_test_engine(&url);
         let cache = Cache::memory(Duration::from_millis(250), 8 * 1024 * 1024);
 
         let first = network
@@ -1538,7 +1863,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let network = Network::from_settings(&Settings::defaults()).unwrap();
+        let network = network_for_test_engine(&url);
         let cache = Cache::memory(Duration::from_millis(250), 8 * 1024 * 1024);
 
         let first = network
@@ -1623,7 +1948,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let network = Network::from_settings(&Settings::defaults()).unwrap();
+        let network = network_for_test_engine(&url);
         let cache = Cache::memory(Duration::from_millis(250), 8 * 1024 * 1024);
 
         let first = network
@@ -1706,7 +2031,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let network = Network::from_settings(&Settings::defaults()).unwrap();
+        let network = network_for_test_engine(&url);
         let cache = Cache::memory(Duration::from_millis(250), 8 * 1024 * 1024);
 
         let first = network
@@ -1824,25 +2149,7 @@ mod tests {
 
     #[test]
     fn user_agents_are_diverse_and_plausible() {
-        let network = Network {
-            client: reqwest::Client::new(),
-            media_client: reqwest::Client::new(),
-            media_proxy_blocked: false,
-            proxied: std::sync::Mutex::new(std::collections::HashMap::new()),
-            outgoing: crate::settings::Outgoing::default(),
-            user_agents: build_user_agents(),
-            suffix: String::new(),
-            retries: 0,
-            counter: AtomicUsize::new(0),
-            api_agent: identified_user_agent(""),
-            identified: None,
-            host_spacing: Duration::ZERO,
-            host_spacing_overrides: Vec::new(),
-            host_slots: std::sync::Mutex::new(std::collections::HashMap::new()),
-            media_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_MEDIA)),
-            system_proxy: Arc::new(Matcher::from_system()),
-            engine_hosts: Arc::new(std::collections::BTreeSet::new()),
-        };
+        let network = network_with(|_| {});
         let first = network.user_agent();
         let second = network.user_agent();
         assert!(first.starts_with("Mozilla/5.0"));
@@ -1870,6 +2177,13 @@ mod tests {
         engine.base_url = Some(url.clone());
         settings.engines = vec![engine];
         let network = Network::from_settings(&settings).unwrap();
+        let unconfigured = Network::from_settings(&Settings::defaults()).unwrap();
+        assert!(matches!(
+            unconfigured
+                .fetch(EngineRequest::get(&url), Duration::from_secs(2), None, None)
+                .await,
+            Err(NetworkError::Build(_))
+        ));
         assert!(matches!(
             network
                 .fetch_image(EngineRequest::get(&url), Duration::from_secs(2), 32)
@@ -2043,7 +2357,7 @@ mod tests {
             .unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(response.header("content-type"), Some("image/png"));
-        assert_eq!(response.body, [b'x'; 32]);
+        assert_eq!(response.body.as_slice(), [b'x'; 32]);
         let error = network
             .fetch_image(
                 EngineRequest::get(format!("http://example.com:{}/compressed", address.port())),
@@ -2228,7 +2542,7 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let network = Network::from_settings(&Settings::defaults()).unwrap();
+        let network = network_for_test_engine(&format!("http://{addr}/"));
         let response = network
             .fetch(
                 EngineRequest::get(format!("http://{addr}/")),
@@ -2300,7 +2614,7 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let network = Network::from_settings(&Settings::defaults()).unwrap();
+        let network = network_for_test_engine(&format!("http://{addr}/"));
         let refused = network
             .fetch(
                 EngineRequest::get(format!("http://{addr}/search")),
@@ -2327,7 +2641,7 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let network = Network::from_settings(&Settings::defaults()).unwrap();
+        let network = network_for_test_engine(&format!("http://{addr}/"));
         let result = network
             .fetch(
                 EngineRequest::get(format!("http://{addr}/search")),
@@ -2391,5 +2705,51 @@ mod tests {
     /// The redirect rule with no proxy and no configured engine hosts.
     fn allowed_by_default(previous: Option<&reqwest::Url>, target: &reqwest::Url) -> bool {
         redirect_allowed(previous, target, false, &std::collections::BTreeSet::new())
+    }
+
+    #[tokio::test]
+    async fn cached_response_reuses_body_allocation_via_arc() {
+        use axum::Router;
+        use std::sync::Arc;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::clone(&calls);
+        let app = Router::new().fallback(move || {
+            requests.fetch_add(1, Ordering::Relaxed);
+            async { "shared-response-body" }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let network = network_for_test_engine(&url);
+        let cache = Cache::memory(Duration::from_secs(60), 1024 * 1024);
+
+        let first = network
+            .fetch(
+                EngineRequest::get(&url),
+                Duration::from_secs(2),
+                Some(&cache),
+                None,
+            )
+            .await
+            .unwrap();
+        let second = network
+            .fetch(
+                EngineRequest::get(&url),
+                Duration::from_secs(2),
+                Some(&cache),
+                None,
+            )
+            .await
+            .unwrap();
+
+        server.abort();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(first.body.as_slice(), b"shared-response-body");
+        assert!(
+            Arc::ptr_eq(&first.body, &second.body),
+            "cache hits should share the Arc<Vec<u8>> body allocation without copying"
+        );
     }
 }

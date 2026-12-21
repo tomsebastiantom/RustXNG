@@ -7,7 +7,7 @@ use futures::future::join_all;
 use rustxng::cache::Cache;
 use rustxng::engine::EngineRequest;
 use rustxng::network::{Network, NetworkError};
-use rustxng::settings::Settings;
+use rustxng::settings::{EngineConfig, Settings};
 
 async fn serve(app: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -16,10 +16,17 @@ async fn serve(app: Router) -> (String, tokio::task::JoinHandle<()>) {
     (url, task)
 }
 
-fn network() -> Network {
+fn settings_for(url: &str) -> Settings {
     let mut settings = Settings::defaults();
+    let mut engine = EngineConfig::new("fixture", "mwmbl", "", &["general"]);
+    engine.base_url = Some(url.into());
+    settings.engines = vec![engine];
     settings.outgoing.retries = 0;
-    Network::from_settings(&settings).unwrap()
+    settings
+}
+
+fn network(url: &str) -> Network {
+    Network::from_settings(&settings_for(url)).unwrap()
 }
 
 #[tokio::test]
@@ -38,7 +45,7 @@ async fn concurrent_identical_cache_misses_share_one_upstream_response() {
         }),
     ))
     .await;
-    let network = network();
+    let network = network(&url);
     let cache = Cache::default();
     let responses = join_all((0..16).map(|_| {
         network.fetch(
@@ -70,7 +77,7 @@ async fn different_headers_are_independent_even_for_the_same_url() {
         }),
     ))
     .await;
-    let network = network();
+    let network = network(&url);
     let cache = Cache::default();
     let responses = join_all(["ja", "en"].map(|lang| {
         network.fetch(
@@ -102,7 +109,7 @@ async fn a_timed_out_waiter_does_not_cancel_the_upstream_request() {
         }),
     ))
     .await;
-    let network = network();
+    let network = network(&url);
     let cache = Cache::default();
     let (leader, waiter) = tokio::join!(
         network.fetch(
@@ -128,36 +135,49 @@ async fn a_timed_out_waiter_does_not_cancel_the_upstream_request() {
 async fn a_cancelled_leader_releases_the_request_for_a_waiter() {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
+    let arrived = Arc::new(tokio::sync::Notify::new());
+    let arrival = arrived.clone();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_first = release.clone();
     let (url, server) = serve(Router::new().route(
         "/",
         get(move || {
             let count = count.clone();
+            let arrival = arrival.clone();
+            let release_first = release_first.clone();
             async move {
-                count.fetch_add(1, Ordering::Relaxed);
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                    arrival.notify_one();
+                    release_first.notified().await;
+                }
                 "result"
             }
         }),
     ))
     .await;
-    let network = network();
+    let network = network(&url);
     let cache = Cache::default();
-    let (leader, waiter) = tokio::join!(
-        network.fetch(
-            EngineRequest::get(&url),
-            Duration::from_millis(30),
-            Some(&cache),
-            None
-        ),
+    let fetch = || {
         network.fetch(
             EngineRequest::get(&url),
             Duration::from_secs(2),
             Some(&cache),
-            None
-        ),
-    );
-    assert!(matches!(leader, Err(NetworkError::Timeout)));
-    assert_eq!(waiter.unwrap().text(), "result");
+            None,
+        )
+    };
+    let mut waiter = std::pin::pin!(fetch());
+    {
+        let leader = std::pin::pin!(fetch());
+        // Hold the first response open until the leader is dropped to avoid timing races.
+        tokio::select! {
+            biased;
+            _ = leader => panic!("leader finished before cancellation"),
+            _ = &mut waiter => panic!("waiter did not wait for the leader"),
+            _ = arrived.notified() => {}
+        }
+    }
+    assert_eq!(waiter.await.unwrap().text(), "result");
+    release.notify_one();
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     server.abort();
 }
@@ -181,7 +201,7 @@ async fn failed_responses_are_retried_by_the_next_caller() {
         }),
     ))
     .await;
-    let network = network();
+    let network = network(&url);
     let cache = Cache::default();
     let (first, next) = tokio::join!(
         network.fetch(
@@ -216,9 +236,8 @@ async fn host_spacing_and_transport_share_one_deadline() {
         }),
     ))
     .await;
-    let mut settings = Settings::defaults();
+    let mut settings = settings_for(&url);
     settings.outgoing.host_spacing_ms = 400;
-    settings.outgoing.retries = 0;
     let network = Network::from_settings(&settings).unwrap();
     network
         .fetch(EngineRequest::get(&url), Duration::from_secs(2), None, None)

@@ -47,10 +47,6 @@ fn base_url(meta: &EngineMeta) -> String {
         .to_string()
 }
 
-fn is_http(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 impl Engine for Duden {
     fn meta(&self) -> &EngineMeta {
         &self.meta
@@ -103,7 +99,7 @@ impl Engine for Duden {
             let Some(url) = absolute_url(&href, &base) else {
                 continue;
             };
-            if !is_http(&url) {
+            if !is_http_url(&url) {
                 continue;
             }
             let title = text(link);

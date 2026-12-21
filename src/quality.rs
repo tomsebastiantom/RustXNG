@@ -153,31 +153,7 @@ fn unrelated_share(query: &Query, results: &[(&str, &str, &str)]) -> f64 {
     1.0 - (hits as f64 / results.len() as f64)
 }
 
-/// Terms of a query used for the overlap check.
-///
-/// Latin words of three or more characters are used as they are. Queries
-/// without long Latin words (Japanese, Chinese, ...) fall back to character
-/// bigrams, which catch the same "nothing in common" case.
-fn query_terms(text: &str) -> Vec<String> {
-    let lower = text.to_lowercase();
-    // Latin words of three or more characters.
-    let mut terms: Vec<String> = lower
-        .split(|character: char| !character.is_alphanumeric())
-        .filter(|word| word.chars().count() >= 3)
-        .map(str::to_string)
-        .collect();
-    // CJK text has no spaces, so use character bigrams for it.
-    let cjk: Vec<char> = lower
-        .chars()
-        .filter(|character| !character.is_ascii() && character.is_alphanumeric())
-        .collect();
-    for window in cjk.windows(2) {
-        terms.push(window.iter().collect());
-    }
-    terms.sort();
-    terms.dedup();
-    terms
-}
+use crate::results::query_terms;
 
 #[cfg(test)]
 mod tests {

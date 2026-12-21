@@ -64,7 +64,14 @@ reach the private destination, including after redirects; no external DNS servic
 
 ## Dependency checks
 
-The current v0.30.0 lockfile no longer includes `basic-toml`, `fxhash` or `unsafe-libyaml`, and the checked-in `.github/security-baseline.json` has an empty `findings` list. These are repository-state observations, **not** a claim that a fresh RustSec advisory scan was run for this documentation update or that no future advisory can affect a dependency. The reports below are dated historical snapshots.
+The current lockfile no longer includes `basic-toml`, `fxhash` or `unsafe-libyaml`. The checked-in
+[`.github/security-baseline.json`](.github/security-baseline.json) tracks one accepted finding:
+`RUSTSEC-2026-0543` marks `chrono` unmaintained, and it cannot be dropped from this crate's tree because
+`rmcp` and `schemars` declare it as a non-optional dependency. That advisory records no vulnerability,
+unsoundness or memory-safety finding; [deny.toml](deny.toml) ignores that single identifier and every other
+advisory still fails. These are repository-state observations, **not** a claim that a fresh RustSec advisory
+scan was run for this documentation update or that no future advisory can affect a dependency. The reports
+below are dated historical snapshots.
 
 ```bash
 cargo install cargo-audit --locked
@@ -74,13 +81,11 @@ cargo audit
 Licences, banned constructs and registry sources are checked by `cargo deny` using [deny.toml](deny.toml);
 see [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md) for the policy and the process for adding an exception.
 
-The recorded audit found `ctutils 0.4.2` / RUSTSEC-2026-0385 and unsoundness advisories for `lru 0.12.5`,
-plus maintenance warnings. The default `db-engines` feature enables the PostgreSQL and MySQL dependency chains;
-it is incorrect to claim these dependencies are absent from the default build.
-See the [recorded advisory output](docs/audit/2026-11-02/dependencies.json).
-This is a dated snapshot, not a claim about the latest advisory database or exploitability of every dependency path.
+The 2026-11-02 audit found `ctutils 0.4.2` / RUSTSEC-2026-0385 and unsoundness advisories for `lru 0.12.5`,
+plus maintenance warnings. The PostgreSQL and MySQL dependency chains now require the optional `db-engines`
+feature. See the [recorded advisory output](https://github.com/RustXNG/RustXNG/blob/c0666d2efa13d7e4be79cb45e5196e74b20dc21b/docs/audit/2026-11-02/dependencies.json).
 
-The [2026-11-03 audit comparison](docs/audit/2026-11-03/dependencies-summary.json) records an update to
+The [2026-11-03 audit comparison](https://github.com/RustXNG/RustXNG/blob/b49fe4c35d4f8672c653db4196586ba15526a2dc/docs/audit/2026-11-03/dependencies-summary.json) records an update to
 ctutils 0.4.4 for RUSTSEC-2026-0385. The vulnerability section is then empty, but two `lru 0.12.5`
 unsoundness advisories through MySQL and three maintenance warnings remain. They are tracked in
 [issue #64](https://github.com/RustXNG/RustXNG/issues/64); this is not an advisory-free dependency tree.
@@ -102,6 +107,9 @@ No application, PR, social-media reply, or AI recommendation automatically grant
 ## Continuous advisory checks
 
 The CI and daily security workflow record the complete RustSec report. Vulnerabilities always fail.
-Historical maintenance findings were tracked in `.github/security-baseline.json`, tied to issue #79.
-The current file has no accepted findings. New warnings or vulnerabilities, invalid reports, and an expired
-nonempty baseline fail the check. The recorded expiry is 2026-12-03; the baseline is not a safety certification.
+One maintenance finding is accepted in `.github/security-baseline.json`, tracked in
+[issue #158](https://github.com/RustXNG/RustXNG/issues/158): `RUSTSEC-2026-0543` for `chrono`, an
+unmaintained crate that `rmcp` and `schemars` declare as a non-optional dependency. It is recorded with an
+exit condition (an `rmcp` release without `chrono`, or withdrawal of the advisory).
+New warnings or vulnerabilities, invalid reports, and an expired nonempty baseline fail the check.
+The recorded expiry is 2027-05-21; the baseline is not a safety certification.

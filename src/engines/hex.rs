@@ -151,10 +151,6 @@ fn string_array(value: &serde_json::Value, path: &str) -> String {
         .unwrap_or_default()
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -59,7 +59,8 @@ struct Line<'a> {
 ///
 /// Blocks are packed toward `target_tokens`; twice that target is the hard cap
 /// for one block. Only a block beyond the hard cap is split, preferring line
-/// boundaries and never splitting UTF-8 characters.
+/// boundaries and never splitting UTF-8 characters. A single character that
+/// costs more than the cap is kept as a chunk of its own.
 pub fn chunk_markdown(
     markdown: &str,
     target_tokens: usize,
@@ -147,12 +148,11 @@ fn emit_chunks(
     };
     let text = &markdown[first.byte_start..last.byte_end];
     let token_count = count_tokens(text, tokenizer);
-    if token_count > hard_cap {
+    if token_count > hard_cap && blocks.len() > 1 {
         if overlap > 0 {
             emit_chunks(markdown, &blocks[overlap..], 0, hard_cap, tokenizer, chunks);
         } else {
             let mid = blocks.len() / 2;
-            debug_assert!(mid > 0, "single units must fit");
             emit_chunks(markdown, &blocks[..mid], 0, hard_cap, tokenizer, chunks);
             emit_chunks(markdown, &blocks[mid..], 0, hard_cap, tokenizer, chunks);
         }
@@ -532,10 +532,12 @@ fn fit_token_span(
         if mid == 0 {
             mid = span.chars().next().expect("nonempty span").len_utf8();
         }
-        // A scalar that costs more than the entire cap cannot form a chunk.
-        if mid < span.len() {
-            fit_token_span(text, start, start + mid, cap, tokenizer, emit);
-            fit_token_span(text, start + mid, end, cap, tokenizer, emit);
+        if mid == span.len() {
+            // One scalar over the cap: exceeding it beats losing the text.
+            emit(start, end, count);
+            return;
         }
+        fit_token_span(text, start, start + mid, cap, tokenizer, emit);
+        fit_token_span(text, start + mid, end, cap, tokenizer, emit);
     }
 }

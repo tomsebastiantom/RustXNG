@@ -105,7 +105,7 @@ pub struct EngineResponse {
     pub status: u16,
     pub final_url: String,
     pub headers: BTreeMap<String, String>,
-    pub body: Vec<u8>,
+    pub body: Arc<Vec<u8>>,
 }
 
 impl EngineResponse {
@@ -114,13 +114,18 @@ impl EngineResponse {
             status,
             final_url: final_url.into(),
             headers: BTreeMap::new(),
-            body,
+            body: Arc::new(body),
         }
     }
 
-    /// The body as UTF-8 (lossy, like upstream's response text).
+    /// Return the response body as an owned `Vec<u8>` without copying when unshared.
+    pub fn into_body_vec(self) -> Vec<u8> {
+        Arc::try_unwrap(self.body).unwrap_or_else(|shared| (*shared).clone())
+    }
+
+    /// Decodes the body using the declared or detected charset.
     pub fn text(&self) -> String {
-        String::from_utf8_lossy(&self.body).to_string()
+        crate::fetch::decode_text(&self.body, self.header("content-type").unwrap_or_default())
     }
 
     pub fn json(&self) -> Result<serde_json::Value, EngineError> {
@@ -129,7 +134,7 @@ impl EngineResponse {
     }
 
     pub fn html(&self) -> Result<Html, EngineError> {
-        Ok(Html::parse_document(&self.text()))
+        crate::content::parse_html(&self.text()).map_err(EngineError::Parse)
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -173,6 +178,17 @@ pub enum EngineError {
     Message(String),
     #[error("engine response could not be parsed: {0}")]
     Parse(String),
+    #[error("engine request failed: {message}")]
+    Network { kind: FailureKind, message: String },
+}
+
+impl From<crate::network::NetworkError> for EngineError {
+    fn from(error: crate::network::NetworkError) -> Self {
+        Self::Network {
+            kind: error.failure_kind(),
+            message: error.to_string(),
+        }
+    }
 }
 
 /// The failure categories the framework tracks per engine.
@@ -243,6 +259,7 @@ impl From<&EngineError> for FailureKind {
             EngineError::TooManyRequests => Self::TooManyRequests,
             EngineError::Parse(_) => Self::Parse,
             EngineError::Message(_) => Self::Other,
+            EngineError::Network { kind, .. } => *kind,
         }
     }
 }
@@ -323,7 +340,11 @@ impl EngineMeta {
             safesearch: config.safesearch.unwrap_or(defaults.safesearch),
             language_support: config.language_support.unwrap_or(defaults.language_support),
             weight: config.weight.unwrap_or(defaults.weight),
-            timeout: Duration::from_secs_f64(config.timeout.unwrap_or(defaults.timeout).max(0.1)),
+            // Embedders can skip validation, so an unusable value falls back.
+            timeout: crate::settings::timeout_from_secs(
+                config.timeout.unwrap_or(defaults.timeout).max(0.1),
+            )
+            .unwrap_or_else(|| Duration::from_secs_f64(defaults.timeout)),
             base_url: config
                 .base_url
                 .clone()
@@ -670,5 +691,39 @@ mod tests {
         let registry = EngineRegistry::from_settings(&settings).expect("registry");
         assert!(registry.get("broken").is_none());
         assert!(registry.failed().iter().any(|(name, _)| name == "broken"));
+    }
+
+    #[test]
+    fn response_text_uses_shift_jis_from_the_content_type() {
+        let body = b"<meta charset=utf-8>\x93\xfa\x96\x7b".to_vec();
+        let mut response = EngineResponse::new(200, "https://example.org", body);
+        response
+            .headers
+            .insert("content-type".into(), "text/html; charset=Shift_JIS".into());
+        assert_eq!(response.text(), "<meta charset=utf-8>日本");
+    }
+
+    #[test]
+    fn response_text_uses_euc_jp_from_meta_charset() {
+        let body = b"<meta charset=euc-jp>\xc6\xfc\xcb\xdc".to_vec();
+        let response = EngineResponse::new(200, "https://example.org", body);
+        assert_eq!(response.text(), "<meta charset=euc-jp>日本");
+    }
+
+    #[test]
+    fn response_text_uses_iso_2022_jp_from_the_content_type() {
+        let body = b"\x1b$BF|K\\\x1b(B".to_vec();
+        let mut response = EngineResponse::new(200, "https://example.org", body);
+        response.headers.insert(
+            "content-type".into(),
+            "text/html; charset=ISO-2022-JP".into(),
+        );
+        assert_eq!(response.text(), "日本");
+    }
+
+    #[test]
+    fn response_text_defaults_to_utf8() {
+        let response = EngineResponse::new(200, "https://example.org", "日本".as_bytes().to_vec());
+        assert_eq!(response.text(), "日本");
     }
 }

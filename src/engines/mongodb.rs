@@ -4,8 +4,12 @@
 //! matching documents as key/value results.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
+
+use bson::doc;
+use futures::TryStreamExt;
+use tokio::sync::Semaphore;
 
 use crate::engine::util::ResultBuilder;
 use crate::engine::{
@@ -14,6 +18,8 @@ use crate::engine::{
 use crate::query::Query;
 use crate::results::Template;
 use crate::settings::EngineConfig;
+
+use super::postgresql::async_db_runtime;
 
 // engine-id: mongodb
 
@@ -28,9 +34,13 @@ const DEFAULTS: EngineDefaults = EngineDefaults {
     timeout: 5.0,
 };
 
+const MAX_DOCUMENTS: u32 = 1_000;
+const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
+
 /// A MongoDB collection.
 pub struct Mongodb {
     meta: EngineMeta,
+    permits: Arc<Semaphore>,
     host: String,
     port: u16,
     username: String,
@@ -52,6 +62,7 @@ impl Mongodb {
             return Err("mongodb requires the database, collection and key options".into());
         }
         Ok(Arc::new(Self {
+            permits: Arc::new(Semaphore::new(4)),
             host: meta.opt_str("host").unwrap_or("127.0.0.1").to_string(),
             port: meta
                 .opt_i64("port")
@@ -65,8 +76,8 @@ impl Mongodb {
             exact_match_only: meta.opt_bool("exact_match_only").unwrap_or(true),
             results_per_page: meta
                 .opt_i64("results_per_page")
-                .and_then(|value| u32::try_from(value).ok())
-                .unwrap_or(20),
+                .unwrap_or(20)
+                .clamp(1, i64::from(MAX_DOCUMENTS)) as u32,
             meta,
         }))
     }
@@ -105,63 +116,112 @@ impl Engine for Mongodb {
     }
 
     fn search_offline(&self, query: &Query, pageno: u32) -> Result<Vec<EngineItem>, EngineError> {
-        use bson::doc;
-        use futures::TryStreamExt;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| {
-                EngineError::Message(format!("mongodb: cannot start the runtime: {error}"))
-            })?;
+        let permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| EngineError::Message("mongodb: too many concurrent queries".into()))?;
         let timeout = self.meta.timeout.max(Duration::from_millis(200));
-        let query_text = query.query_text().to_string();
-        let skip = u64::from(pageno.saturating_sub(1)) * u64::from(self.results_per_page);
-
-        runtime.block_on(async move {
-            let client = mongodb::Client::with_uri_str(self.connection_uri())
-                .await
-                .map_err(|error| {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let query_text = query.query_text();
+        let filter = if self.exact_match_only {
+            doc! { &self.key: { "$eq": query_text } }
+        } else {
+            doc! { &self.key: { "$regex": regex_escape(&query_text), "$options": "i" } }
+        };
+        let uri = self.connection_uri();
+        let database = self.database.clone();
+        let collection = self.collection.clone();
+        let limit = self.results_per_page;
+        let skip = u64::from(pageno.saturating_sub(1)) * u64::from(limit);
+        let (send, receive) = mpsc::sync_channel(1);
+        async_db_runtime()?.spawn(async move {
+            let future = async {
+                let mut options =
+                    mongodb::options::ClientOptions::parse(&uri)
+                        .await
+                        .map_err(|error| {
+                            EngineError::Message(format!(
+                                "mongodb: invalid connection URI: {error}"
+                            ))
+                        })?;
+                options.connect_timeout = Some(timeout);
+                options.server_selection_timeout = Some(timeout);
+                let client = mongodb::Client::with_options(options).map_err(|error| {
                     EngineError::Message(format!("mongodb: cannot connect: {error}"))
                 })?;
-            let collection = client
-                .database(&self.database)
-                .collection::<bson::Document>(&self.collection);
-            let filter = if self.exact_match_only {
-                doc! { &self.key: { "$eq": &query_text } }
-            } else {
-                let pattern = regex_escape(&query_text);
-                doc! { &self.key: { "$regex": pattern, "$options": "i" } }
-            };
-            let future = async {
+                let collection = client
+                    .database(&database)
+                    .collection::<bson::RawDocumentBuf>(&collection);
                 let mut cursor = collection
-                    .find(filter.clone())
+                    .find(filter)
                     .skip(skip)
-                    .limit(i64::from(self.results_per_page))
+                    .limit(i64::from(limit))
+                    .batch_size(limit.min(16))
+                    .max_time(timeout)
                     .await
                     .map_err(|error| {
                         EngineError::Message(format!("mongodb: query failed: {error}"))
                     })?;
                 let mut results = Vec::new();
-                while let Some(document) = cursor.try_next().await.map_err(|error| {
-                    EngineError::Message(format!("mongodb: cursor failed: {error}"))
-                })? {
+                let mut bson_bytes = 0;
+                let mut result_bytes = 0;
+                while results.len() < limit as usize {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(query_timeout());
+                    }
+                    let Some(raw) = cursor.try_next().await.map_err(|error| {
+                        EngineError::Message(format!("mongodb: cursor failed: {error}"))
+                    })?
+                    else {
+                        break;
+                    };
+                    charge_result_bytes(&mut bson_bytes, raw.as_bytes().len())?;
+                    let document = bson::Document::try_from(raw).map_err(|error| {
+                        EngineError::Message(format!("mongodb: cannot decode document: {error}"))
+                    })?;
                     let mut map = BTreeMap::new();
-                    for (key, value) in document.iter() {
+                    for (key, value) in document {
                         if key == "_id" {
                             continue;
                         }
-                        map.insert(key.clone(), bson_value_text(value));
+                        let text = bson_value_text(&value);
+                        charge_result_bytes(&mut result_bytes, key.len() + text.len())?;
+                        map.insert(key, text);
                     }
                     results.push(row_to_item(results.len(), map));
                 }
-                Ok::<Vec<EngineItem>, EngineError>(results)
+                Ok(results)
             };
-            tokio::time::timeout(timeout, future)
+            let results = tokio::time::timeout_at(deadline, future)
                 .await
-                .map_err(|_| EngineError::Message("mongodb: query timed out".into()))?
-        })
+                .unwrap_or_else(|_| Err(query_timeout()));
+            drop(permit);
+            let _ = send.send(results);
+        });
+        receive
+            .recv_timeout(deadline.saturating_duration_since(tokio::time::Instant::now()))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => query_timeout(),
+                mpsc::RecvTimeoutError::Disconnected => {
+                    EngineError::Message("mongodb: query worker stopped".into())
+                }
+            })?
     }
+}
+
+fn query_timeout() -> EngineError {
+    EngineError::Message("mongodb: query timed out".into())
+}
+
+fn charge_result_bytes(total: &mut usize, bytes: usize) -> Result<(), EngineError> {
+    *total += bytes;
+    if *total > MAX_RESULT_BYTES {
+        return Err(EngineError::Message(
+            "mongodb: result byte limit exceeded".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn regex_escape(value: &str) -> String {
@@ -221,6 +281,28 @@ mod tests {
                 .insert(key.into(), toml::Value::String(value.into()));
         }
         config
+    }
+
+    #[test]
+    fn find_limits_are_positive_and_bounded() {
+        for (configured, expected) in [(-1, 1), (0, 1), (15, 15), (i64::MAX, MAX_DOCUMENTS)] {
+            let mut settings = config();
+            settings
+                .extra
+                .insert("results_per_page".into(), toml::Value::Integer(configured));
+            assert_eq!(
+                Mongodb::from_config(&settings).unwrap().results_per_page,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn accumulated_document_bytes_are_bounded() {
+        let mut bytes = 0;
+        charge_result_bytes(&mut bytes, MAX_RESULT_BYTES - 1).unwrap();
+        charge_result_bytes(&mut bytes, 1).unwrap();
+        assert!(charge_result_bytes(&mut bytes, 1).is_err());
     }
 
     #[test]

@@ -47,16 +47,6 @@ fn attribute(start: &BytesStart<'_>, name: &str) -> String {
         .unwrap_or_default()
 }
 
-fn humanize_bytes(mut size: f64) -> String {
-    const SUFFIX: [&str; 5] = ["B ", "KB", "MB", "GB", "TB"];
-    let mut position = 0usize;
-    while size > 1024.0 && position < 4 {
-        position += 1;
-        size /= 1024.0;
-    }
-    format!("{size:.2} {}", SUFFIX[position])
-}
-
 fn pick(item: &XmlItem, keys: &[&str], prefix: &str) -> String {
     keys.iter()
         .map(|key| item.get(key))

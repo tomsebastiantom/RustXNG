@@ -17,8 +17,9 @@ use futures::StreamExt;
 use super::AppState;
 use super::extract_api::error;
 use super::limiter::ClientAddr;
+use crate::research::stream::shutdown_requested;
 use crate::research::{
-    CancelToken, EventSink, ResearchEvent, ResearchRequest, ResearchStream, StreamFormat,
+    CancelHandle, EventSink, ResearchEvent, ResearchRequest, ResearchStream, StreamFormat,
     execute_with_progress, report_json, timed_out_empty,
 };
 
@@ -65,27 +66,40 @@ pub(super) async fn respond(
     // One run fans out into many outbound requests, so concurrent runs are
     // bounded and excess callers are refused instead of queued.
     let Ok(slot) = state.searcher.research_slots.clone().try_acquire_owned() else {
-        return message(
+        return error(
             StatusCode::TOO_MANY_REQUESTS,
             "too many concurrent research requests; retry later",
         );
     };
     if let Some(format) = stream_format(&request, headers) {
         return stream(
-            ResearchStream::spawn(state.searcher.clone(), options, slot),
+            ResearchStream::spawn_until(
+                state.searcher.clone(),
+                options,
+                slot,
+                state.shutdown.clone(),
+            ),
             format,
         );
     }
-    let (report, has_progress) = execute_with_progress(
+    let (canceller, cancel) = CancelHandle::new();
+    let mut run = std::pin::pin!(execute_with_progress(
         &state.searcher,
         &options,
-        CancelToken::never(),
+        cancel,
         EventSink::none(),
         report_json,
-    )
-    .await;
+    ));
+    let (report, has_progress) = tokio::select! {
+        outcome = &mut run => outcome,
+        // A stopping server answers with what the run has so far.
+        () = shutdown_requested(state.shutdown.clone()) => {
+            canceller.cancel();
+            run.await
+        }
+    };
     if timed_out_empty(&report, has_progress) {
-        return message(
+        return error(
             StatusCode::GATEWAY_TIMEOUT,
             &format!(
                 "research did not finish within {}s; reduce max_queries or max_sources",
@@ -94,10 +108,6 @@ pub(super) async fn respond(
         );
     }
     Json(report).into_response()
-}
-
-fn message(status: StatusCode, message: &str) -> Response {
-    (status, Json(serde_json::json!({ "error": message }))).into_response()
 }
 
 /// The stream the caller asked for, by `stream_format`, `stream` or `Accept`.

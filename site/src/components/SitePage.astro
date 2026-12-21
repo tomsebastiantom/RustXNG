@@ -15,10 +15,12 @@ const isJa = lang === 'ja';
 
 <Layout
   lang={lang}
-  title="RustXNG — Self-Hosted Metasearch & Web Extraction"
+  title={isJa
+    ? 'RustXNG — セルフホスト型メタ検索・Web 抽出（Rust 製）'
+    : 'RustXNG — Self-hosted metasearch and web extraction in Rust'}
   description={isJa
-    ? '複数の検索元を統合し、きれいな Markdown を返す Rust 製セルフホスト検索・Web 抽出基盤。'
-    : 'Fast, self-hosted metasearch and web extraction infrastructure written in Rust.'}
+    ? '複数の検索元を統合して順位を付け、Markdown 抽出と根拠付きリサーチ（SSE ストリーミング）を返す Rust 製セルフホスト基盤。MCP の 4 ツールと Python / TypeScript / Rust クライアントに対応。'
+    : 'Self-hosted metasearch in Rust: merged rankings, Markdown extraction, and evidence-grounded research streamed over SSE, with four MCP tools and Python, TypeScript, and Rust clients.'}
 >
   <!-- Hero viewport -->
   <div class="relative flex min-h-[100svh] flex-col justify-between overflow-hidden">
@@ -111,7 +113,7 @@ const isJa = lang === 'ja';
 
     <!-- Interactive 3D internet globe centerpiece -->
     <div class="absolute inset-0 z-0">
-      <ParticleXCanvas client:load />
+      <ParticleXCanvas client:idle />
     </div>
 
     <!-- Bottom-anchored asymmetric editorial hero footer -->
@@ -139,8 +141,8 @@ const isJa = lang === 'ja';
 
           <p class="mt-4 max-w-[54ch] text-[14.5px] leading-[1.85] text-[var(--ink-secondary)]">
             {isJa
-              ? '複数の検索エンジンを並列に引いて順位統合し、指定 URL から Markdown・リンク・構造化データを抽出します。ブラウザ UI・HTTP API・MCP に対応。'
-              : 'Queries multiple search providers in parallel, deduplicates results into one ranking, and extracts Markdown, links, and structured records over Web UI, HTTP API, and MCP.'}
+              ? '複数の検索エンジンを並列に引いて順位統合し、指定 URL から Markdown・リンク・構造化データを抽出します。/research は複数ソースを引用付きでまとめ、進捗を SSE で逐次返します。ブラウザ UI・HTTP API・MCP に対応。'
+              : 'Queries multiple search providers in parallel, merges them into one ranking, and extracts Markdown, links, and structured records. /research assembles several sources with cited evidence and streams progress over SSE.'}
           </p>
         </div>
 

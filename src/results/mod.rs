@@ -152,11 +152,6 @@ pub struct SearchResult {
     /// Components of `score`, only when the request asked for an explanation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score_breakdown: Option<ScoreBreakdown>,
-    /// Whether the result belongs to the group of the previous one (UI only).
-    #[serde(skip)]
-    pub open_group: bool,
-    #[serde(skip)]
-    pub close_group: bool,
 }
 
 fn is_medium(priority: &Priority) -> bool {
@@ -315,6 +310,8 @@ pub struct ResultContainer {
     source_ranks: Vec<Vec<SourceRank>>,
     dedup: DedupPolicy,
     explain: bool,
+    include_domains: Vec<String>,
+    exclude_domains: Vec<String>,
     pub infoboxes: Vec<Infobox>,
     pub suggestions: BTreeSet<String>,
     pub answers: Vec<String>,
@@ -325,7 +322,6 @@ pub struct ResultContainer {
     pub paging: bool,
     pub redirect_url: Option<String>,
     closed: bool,
-    ordered: Vec<SearchResult>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -545,6 +541,14 @@ impl ResultContainer {
         self.dedup = policy;
     }
 
+    /// Set the domain filter applied when the container closes. Filtering
+    /// there precedes duplicate consolidation, so an excluded copy can
+    /// never absorb and erase an eligible one.
+    pub fn set_domain_filter(&mut self, include: &[String], exclude: &[String]) {
+        self.include_domains = include.to_vec();
+        self.exclude_domains = exclude.to_vec();
+    }
+
     /// Keeps each result's [ScoreBreakdown] when the container closes.
     pub fn set_explain(&mut self, explain: bool) {
         self.explain = explain;
@@ -617,14 +621,20 @@ impl ResultContainer {
         let signals = rank::RankingSignals::new(understanding);
         let now = chrono::Utc::now();
         for (result, ranks) in self.main.iter_mut().zip(&self.source_ranks) {
-            let mut weight = 1.0;
-            for (source, engine) in result.engines.iter().enumerate() {
-                weight *= ranks
-                    .get(source)
-                    .map(|rank| rank.weight)
-                    .unwrap_or_else(|| weight_of(engine));
-            }
-            weight *= result.positions.len() as f64;
+            // Sum per-engine weights so confirming low-weight sources cannot
+            // lower a score and high-weight sources scale linearly instead of
+            // multiplying. Identical to `product * n` when every weight is 1.0.
+            let weight: f64 = result
+                .engines
+                .iter()
+                .enumerate()
+                .map(|(source, engine)| {
+                    ranks
+                        .get(source)
+                        .map(|rank| rank.weight)
+                        .unwrap_or_else(|| weight_of(engine))
+                })
+                .sum();
             let mut score = 0.0;
             for position in &result.positions {
                 match result.priority {
@@ -648,12 +658,25 @@ impl ResultContainer {
             explain(result, breakdown);
         }
 
+        self.main
+            .retain(|result| !rank::is_unmatched_mdn_result(result, query_terms));
+
         // --- near-duplicate consolidation ---
         // The URL key absorbs AMP, mobile and print copies, but the same
         // article published under two paths of one host (a re-published
         // version, a trailing-slash variant) can only be recognised from its
         // title and body. A wrong merge destroys evidence, so only a nearly
         // identical body qualifies.
+        //
+        // Domain filtering runs first: consolidation merges across domains,
+        // and an excluded higher-scoring copy would otherwise absorb and
+        // erase an eligible copy of the same page.
+        filter_results(
+            &mut self.main,
+            &self.include_domains,
+            &self.exclude_domains,
+            None,
+        );
         if self.dedup.near_duplicates {
             merge_near_duplicates(&mut self.main);
         }
@@ -669,16 +692,47 @@ impl ResultContainer {
             result.source_family = Some(source_family(&result.engines).to_string());
         }
 
-        self.ordered = order_results(&self.main);
+        order_results(&mut self.main);
     }
 
     /// Results sorted the way the UI shows them (upstream
-    /// `get_ordered_results`).
+    /// `get_ordered_results`). After a close this is the merged, grouped
+    /// order; before it, the collection order.
     pub fn ordered(&self) -> &[SearchResult] {
-        &self.ordered
+        &self.main
     }
 
-    /// Results without deduplication-group ordering, in score order.
+    /// The ordered results, moved out of the container instead of cloned.
+    pub fn into_ordered(mut self) -> Vec<SearchResult> {
+        if !self.closed {
+            order_results(&mut self.main);
+        }
+        self.main
+    }
+
+    /// Everything a finished search reports, moved out of the container
+    /// instead of cloned.
+    pub fn into_parts(mut self) -> ResultParts {
+        if !self.closed {
+            order_results(&mut self.main);
+        }
+        let number_of_results = self.number_of_results();
+        ResultParts {
+            results: std::mem::take(&mut self.main),
+            number_of_results,
+            paging: self.paging,
+            infoboxes: std::mem::take(&mut self.infoboxes),
+            suggestions: std::mem::take(&mut self.suggestions).into_iter().collect(),
+            answers: std::mem::take(&mut self.answers),
+            corrections: std::mem::take(&mut self.corrections).into_iter().collect(),
+            engine_data: std::mem::take(&mut self.engine_data),
+            unresponsive_engines: std::mem::take(&mut self.unresponsive_engines),
+            timings: std::mem::take(&mut self.timings),
+        }
+    }
+
+    /// The collected results in merge order; after a close the same grouped
+    /// order as [`Self::ordered`].
     pub fn main_results(&self) -> &[SearchResult] {
         &self.main
     }
@@ -707,6 +761,22 @@ impl ResultContainer {
             load,
         });
     }
+}
+
+/// A finished container's report parts, moved out by
+/// [`ResultContainer::into_parts`].
+#[derive(Debug, Default)]
+pub struct ResultParts {
+    pub results: Vec<SearchResult>,
+    pub number_of_results: u64,
+    pub paging: bool,
+    pub infoboxes: Vec<Infobox>,
+    pub suggestions: Vec<String>,
+    pub answers: Vec<String>,
+    pub corrections: Vec<String>,
+    pub engine_data: BTreeMap<String, BTreeMap<String, String>>,
+    pub unresponsive_engines: Vec<UnresponsiveEngine>,
+    pub timings: Vec<Timing>,
 }
 
 /// Whether an engine name is one of this instance's own indexes.
@@ -757,17 +827,27 @@ fn merge_result(origin: &mut SearchResult, other: &SearchResult) {
     if !origin.engines.contains(&other.engine) {
         origin.engines.push(other.engine.clone());
     }
-    if origin.title.is_empty() && !other.title.is_empty() {
+    if (origin.title.is_empty() || origin.title == origin.url) && !other.title.is_empty() {
         origin.title = other.title.clone();
     }
-    if origin.content.len() < other.content.len() {
+    if origin.content.chars().count() < other.content.chars().count() {
         origin.content = other.content.clone();
     }
     if origin.category.is_empty() && !other.category.is_empty() {
         origin.category = other.category.clone();
     }
-    if origin.published_date.is_none() {
-        origin.published_date = other.published_date.clone();
+    let date_parseable = |value: &str| {
+        chrono::DateTime::parse_from_rfc3339(value).is_ok()
+            || chrono::DateTime::parse_from_rfc2822(value).is_ok()
+            || chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok()
+    };
+    if origin.published_date.is_none()
+        || (other.published_date.as_deref().is_some_and(date_parseable)
+            && !origin.published_date.as_deref().is_some_and(date_parseable))
+    {
+        if other.published_date.is_some() {
+            origin.published_date = other.published_date.clone();
+        }
     }
     if origin.thumbnail.is_none() {
         origin.thumbnail = other.thumbnail.clone();
@@ -864,6 +944,7 @@ fn distill_transfers(results: &mut Vec<SearchResult>, _query_terms: &[String]) {
     // なので、ペア比較をバケツ内に限定して入力サイズに対してほぼ線形にする。
     // （バケツをまたぐ全ペア比較は、エンジンが返す件数の2乗に比例する。）
     let mut buckets: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut cached_grams: Vec<Option<Option<Vec<u128>>>> = Vec::new();
     let mut keep: Vec<SearchResult> = Vec::with_capacity(results.len());
     'outer: for mut candidate in results.drain(..) {
         let cand_norm = normalize_title_for_dedup(&candidate.title);
@@ -871,9 +952,11 @@ fn distill_transfers(results: &mut Vec<SearchResult>, _query_terms: &[String]) {
         // 統合せず、そのまま残す。
         if cand_norm.is_empty() {
             keep.push(candidate);
+            cached_grams.push(None);
             continue 'outer;
         }
         let cand_nums = title_numbers(&candidate.title);
+        let mut candidate_grams: Option<Option<Vec<u128>>> = None;
         if let Some(indices) = buckets.get(&cand_norm) {
             for &index in indices {
                 let existing = &mut keep[index];
@@ -883,21 +966,32 @@ fn distill_transfers(results: &mut Vec<SearchResult>, _query_terms: &[String]) {
                 if content_host(&existing.url) == content_host(&candidate.url) {
                     continue;
                 }
-                let ex_norm = normalize_title_for_dedup(&existing.title);
-                if ex_norm != cand_norm {
-                    continue;
-                }
                 if title_numbers(&existing.title) != cand_nums {
                     continue; // 数字が違う = 別の記事（版番号・CVE 番号が違う）
                 }
-                // title_dice の検査は不要: ここに来る時点で正規化タイトルは
-                // 文字列として一致しており、空白を含まない正規化済み文字列の
-                // 語集合 Dice は常に 1.0 になる。
+                // Guard against collapsing distinct pages that share a generic
+                // title across hosts (e.g. two vendors' "料金プラン" pages).
+                let existing_g =
+                    cached_grams[index].get_or_insert_with(|| body_grams(&existing.content));
+                let candidate_g =
+                    candidate_grams.get_or_insert_with(|| body_grams(&candidate.content));
+                match (existing_g.as_deref(), candidate_g.as_deref()) {
+                    (Some(eg), Some(cg)) => {
+                        let overlap = sorted_intersection_count(eg, cg);
+                        let dice = 2.0 * overlap as f64 / (eg.len() + cg.len()) as f64;
+                        if dice < 0.2 {
+                            continue;
+                        }
+                    }
+                    _ if is_generic_dedup_title(&cand_norm) => continue,
+                    _ => {}
+                }
                 if candidate.score > existing.score {
                     // より強い結果を構造体ごと代表にする。フィールド単位の交換だと
                     // published_date・thumbnail・metadata などが敗者側のまま残る。
                     // 正規化タイトルは一致済みなのでバケツの所属は変わらない。
                     std::mem::swap(existing, &mut candidate);
+                    std::mem::swap(&mut cached_grams[index], &mut candidate_grams);
                 }
                 // 転載として統合する。吸収された側（交換済みなら常に candidate）の
                 // 出所を merged_sources に記録する（代表自身を指す項目は残さない）。
@@ -922,6 +1016,7 @@ fn distill_transfers(results: &mut Vec<SearchResult>, _query_terms: &[String]) {
         }
         let index = keep.len();
         keep.push(candidate);
+        cached_grams.push(candidate_grams);
         buckets.entry(cand_norm).or_default().push(index);
     }
     *results = keep;
@@ -945,7 +1040,7 @@ fn merge_near_duplicates(results: &mut Vec<SearchResult>) {
     // 4-gram 集合は組み立てが重いため、同じバケツで初めて必要になった
     // 結果に対してだけ遅延構築する。
     let mut buckets: HashMap<(String, String), Vec<usize>> = HashMap::new();
-    let mut grams: Vec<Option<BTreeSet<String>>> = Vec::new();
+    let mut grams: Vec<Option<Vec<u128>>> = Vec::new();
     let mut keep: Vec<SearchResult> = Vec::with_capacity(results.len());
     'outer: for mut candidate in results.drain(..) {
         let candidate_host = content_host(&candidate.url);
@@ -955,60 +1050,59 @@ fn merge_near_duplicates(results: &mut Vec<SearchResult>) {
             grams.push(None);
             continue 'outer;
         }
-        let Some(candidate_grams) = body_grams(&candidate.content) else {
-            keep.push(candidate);
-            grams.push(None);
-            continue 'outer;
-        };
         let key = (candidate_host, candidate_title);
+        // Build 4-grams lazily only when another item shares the same (host, title) bucket.
+        let mut candidate_grams: Option<Vec<u128>> = None;
         if let Some(indices) = buckets.get(&key) {
-            for &index in indices {
-                let existing = &mut keep[index];
-                if grams[index].is_none() {
-                    grams[index] = body_grams(&existing.content);
-                }
-                let Some(existing_grams) = &grams[index] else {
-                    continue;
-                };
-                let overlap = existing_grams.intersection(&candidate_grams).count();
-                let dice =
-                    2.0 * overlap as f64 / (existing_grams.len() + candidate_grams.len()) as f64;
-                if dice < 0.9 {
-                    continue;
-                }
-                // Keep the stronger result as the representative and record where
-                // the absorbed copy came from, the same way distillation does.
-                // Swapping the whole struct keeps the winner's metadata; a
-                // field-wise swap would leave the loser's dates and thumbnails.
-                if candidate.score > existing.score {
-                    std::mem::swap(existing, &mut candidate);
-                    // 代表が candidate の本文を引き継いだので、4-gram も
-                    // そちらに合わせる（統合条件上 host と正規化タイトルは
-                    // 一致済みで、バケツの所属は変わらない）。
-                    grams[index] = Some(candidate_grams.clone());
-                }
-                let absorbed = format!("{} | {}", candidate.title, candidate.url);
-                existing.merged_sources.push(absorbed);
-                for source in candidate.merged_sources.drain(..) {
-                    if !existing.merged_sources.contains(&source) {
-                        existing.merged_sources.push(source);
+            if let Some(built) = body_grams(&candidate.content) {
+                for &index in indices {
+                    let existing = &mut keep[index];
+                    if grams[index].is_none() {
+                        grams[index] = body_grams(&existing.content);
                     }
-                }
-                // engines / positions は並行配列: 新しく加わる engine の分だけ
-                // 対応する position を足す。
-                let positions = std::mem::take(&mut candidate.positions);
-                for (engine, position) in candidate.engines.drain(..).zip(positions) {
-                    if !existing.engines.contains(&engine) {
-                        existing.engines.push(engine);
-                        existing.positions.push(position);
+                    let Some(existing_grams) = &grams[index] else {
+                        continue;
+                    };
+                    let overlap = sorted_intersection_count(existing_grams, &built);
+                    let dice = 2.0 * overlap as f64 / (existing_grams.len() + built.len()) as f64;
+                    if dice < 0.9 {
+                        continue;
                     }
+                    // Keep the stronger result as the representative and record where
+                    // the absorbed copy came from, the same way distillation does.
+                    // Swapping the whole struct keeps the winner's metadata; a
+                    // field-wise swap would leave the loser's dates and thumbnails.
+                    if candidate.score > existing.score {
+                        std::mem::swap(existing, &mut candidate);
+                        // 代表が candidate の本文を引き継いだので、4-gram も
+                        // そちらに合わせる（統合条件上 host と正規化タイトルは
+                        // 一致済みで、バケツの所属は変わらない）。
+                        grams[index] = Some(built.clone());
+                    }
+                    let absorbed = format!("{} | {}", candidate.title, candidate.url);
+                    existing.merged_sources.push(absorbed);
+                    for source in candidate.merged_sources.drain(..) {
+                        if !existing.merged_sources.contains(&source) {
+                            existing.merged_sources.push(source);
+                        }
+                    }
+                    // engines / positions は並行配列: 新しく加わる engine の分だけ
+                    // 対応する position を足す。
+                    let positions = std::mem::take(&mut candidate.positions);
+                    for (engine, position) in candidate.engines.drain(..).zip(positions) {
+                        if !existing.engines.contains(&engine) {
+                            existing.engines.push(engine);
+                            existing.positions.push(position);
+                        }
+                    }
+                    continue 'outer;
                 }
-                continue 'outer;
+                candidate_grams = Some(built);
             }
         }
         let index = keep.len();
         keep.push(candidate);
-        grams.push(Some(candidate_grams));
+        grams.push(candidate_grams);
         buckets.entry(key).or_default().push(index);
     }
     *results = keep;
@@ -1035,12 +1129,74 @@ fn content_host(url: &str) -> String {
     host
 }
 
-/// Character 4-grams of a snippet, or None when it is too short to compare.
+/// Rejects cross-host title-only merges for generic page labels when bodies are too short.
+fn is_generic_dedup_title(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "pricing"
+            | "plans"
+            | "pricingplans"
+            | "price"
+            | "documentation"
+            | "docs"
+            | "overview"
+            | "home"
+            | "homepage"
+            | "login"
+            | "signin"
+            | "signup"
+            | "quickstart"
+            | "gettingstarted"
+            | "faq"
+            | "about"
+            | "contact"
+            | "support"
+            | "blog"
+            | "news"
+            | "料金"
+            | "料金プラン"
+            | "価格"
+            | "ドキュメント"
+            | "概要"
+            | "ホーム"
+            | "ログイン"
+            | "よくある質問"
+            | "お問い合わせ"
+            | "サポート"
+            | "ニュース"
+            | "ブログ"
+            | "가격"
+            | "요금"
+            | "요금제"
+            | "문서"
+            | "개요"
+            | "홈"
+            | "로그인"
+    )
+}
+
+/// Counts shared elements between two sorted, deduplicated slices in O(n + m).
+fn sorted_intersection_count(left: &[u128], right: &[u128]) -> usize {
+    let (mut i, mut j, mut count) = (0, 0, 0);
+    while i < left.len() && j < right.len() {
+        match left[i].cmp(&right[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                count += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Character 4-grams of a snippet packed losslessly into 84-bit keys.
 ///
-/// A short snippet is too generic to prove that two pages are the same, so
-/// merging stops there. Four-character shingles work for space-delimited and
-/// CJK text alike.
-fn body_grams(content: &str) -> Option<BTreeSet<String>> {
+/// Four Unicode scalar values (<= 21 bits each) fit exactly in one `u128`,
+/// avoiding per-shingle `String` allocations while preserving exact equality.
+fn body_grams(content: &str) -> Option<Vec<u128>> {
     const MIN_CHARS: usize = 80;
     const GRAM: usize = 4;
     let normalized: Vec<char> = content
@@ -1051,12 +1207,17 @@ fn body_grams(content: &str) -> Option<BTreeSet<String>> {
     if normalized.len() < MIN_CHARS {
         return None;
     }
-    Some(
-        normalized
-            .windows(GRAM)
-            .map(|window| window.iter().collect())
-            .collect(),
-    )
+    let mut keys: Vec<u128> = Vec::with_capacity(normalized.len() - GRAM + 1);
+    for window in normalized.windows(GRAM) {
+        let key = ((u128::from(window[0] as u32)) << 63)
+            | ((u128::from(window[1] as u32)) << 42)
+            | ((u128::from(window[2] as u32)) << 21)
+            | u128::from(window[3] as u32);
+        keys.push(key);
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    Some(keys)
 }
 
 /// Search engines wrap outbound links in their own redirector
@@ -1213,7 +1374,7 @@ fn dedup_key_with(url: &str, strip_variants: bool) -> String {
         Some(port) => format!("{host}:{port}"),
         None => host,
     };
-    let path = parsed.path().trim_end_matches('/');
+    let path = normalize_percent_hex(parsed.path().trim_end_matches('/'));
     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
     for (key, value) in parsed.query_pairs() {
         if is_tracking_param(&key) {
@@ -1237,6 +1398,30 @@ fn dedup_key_with(url: &str, strip_variants: bool) -> String {
             format!("?{query}")
         }
     )
+}
+
+/// Uppercase `%xx` hex escapes so cross-provider Japanese URLs share one dedup key.
+fn normalize_percent_hex(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = String::with_capacity(path.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push(bytes[i + 1].to_ascii_uppercase() as char);
+            out.push(bytes[i + 2].to_ascii_uppercase() as char);
+            i += 3;
+        } else {
+            let ch = path[i..].chars().next().unwrap_or_default();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 fn www_variant_key(url: &str) -> Option<String> {
@@ -2517,5 +2702,78 @@ mod tests {
         let legacy_scores: Vec<f64> = legacy.ordered().iter().map(|r| r.score).collect();
         let explicit_scores: Vec<f64> = explicit.ordered().iter().map(|r| r.score).collect();
         assert_eq!(legacy_scores, explicit_scores);
+    }
+
+    #[test]
+    fn additive_weights_never_lower_a_score_when_a_low_weight_engine_agrees() {
+        let mut single = ResultContainer::new();
+        single.extend(
+            "primary",
+            1.0,
+            vec![result("https://example.com/page", "Page")],
+        );
+        single.close(|_| 1.0, &[], 0.0, "", 0.0);
+
+        let mut agreed = ResultContainer::new();
+        agreed.extend(
+            "primary",
+            1.0,
+            vec![result("https://example.com/page", "Page")],
+        );
+        agreed.extend(
+            "minor",
+            0.2,
+            vec![result("https://example.com/page", "Page")],
+        );
+        agreed.close(|_| 1.0, &[], 0.0, "", 0.0);
+
+        assert!(agreed.ordered()[0].score > single.ordered()[0].score);
+    }
+
+    #[test]
+    fn distill_transfers_keeps_generic_titles_with_divergent_bodies_separate() {
+        let mut a = SearchResult::new("https://vendor-a.test/pricing", "料金プラン");
+        a.content = "あ".repeat(100);
+        let mut b = SearchResult::new("https://vendor-b.test/pricing", "料金プラン");
+        b.content = "い".repeat(100);
+        let mut container = ResultContainer::new();
+        container.extend("e1", 1.0, vec![EngineItem::Result(a)]);
+        container.extend("e2", 1.0, vec![EngineItem::Result(b)]);
+        container.close(|_| 1.0, &[], 0.0, "", 0.0);
+        assert_eq!(container.ordered().len(), 2);
+    }
+
+    #[test]
+    fn dedup_normalizes_percent_hex_case_for_japanese_paths() {
+        assert_eq!(
+            dedup_key("https://example.jp/docs/%e6%9d%b1%e4%ba%ac"),
+            dedup_key("https://example.jp/docs/%E6%9D%B1%E4%BA%AC")
+        );
+    }
+
+    #[test]
+    fn distill_transfers_keeps_short_generic_titles_across_hosts_separate() {
+        let mut a = SearchResult::new("https://vendor-a.test/pricing", "料金プラン");
+        a.content = "A社プラン詳細".to_string();
+        let mut b = SearchResult::new("https://vendor-b.test/pricing", "料金プラン");
+        b.content = "B社プラン詳細".to_string();
+        let mut container = ResultContainer::new();
+        container.extend("e1", 1.0, vec![EngineItem::Result(a)]);
+        container.extend("e2", 1.0, vec![EngineItem::Result(b)]);
+        container.close(|_| 1.0, &[], 0.0, "", 0.0);
+        assert_eq!(container.ordered().len(), 2);
+    }
+
+    #[test]
+    fn packed_body_grams_match_unicode_exactness() {
+        let text_a = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほ".repeat(3);
+        let text_b = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほ".repeat(3);
+        let text_c = "かきくけこさしすせそたちつてとなにぬねのはひふへほまみむめも".repeat(3);
+        let ga = body_grams(&text_a).unwrap();
+        let gb = body_grams(&text_b).unwrap();
+        let gc = body_grams(&text_c).unwrap();
+        assert_eq!(ga, gb);
+        assert_eq!(sorted_intersection_count(&ga, &gb), ga.len());
+        assert!(sorted_intersection_count(&ga, &gc) < ga.len());
     }
 }

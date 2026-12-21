@@ -9,20 +9,16 @@ use axum::http::{Request, StatusCode, Uri, header};
 use futures::StreamExt;
 use tower::ServiceExt;
 
-use rustxng::web::{AppState, favicons, image_proxy, router};
+use rustxng::web::{AppState, image_proxy, router};
 use rustxng::{Searcher, Settings};
 
 #[tokio::test]
 async fn media_proxies_refuse_remote_dns_proxies_without_connecting() {
     let requests = Arc::new(AtomicUsize::new(0));
     let counter = requests.clone();
-    let upstream = Router::new().fallback(move |uri: Uri| {
+    let upstream = Router::new().fallback(move |_uri: Uri| {
         counter.fetch_add(1, Ordering::SeqCst);
-        let limit = if uri.path() == "/image" {
-            image_proxy::MAX_SIZE
-        } else {
-            favicons::MAX_SIZE
-        };
+        let limit = image_proxy::MAX_SIZE;
         async move {
             let chunks =
                 futures::stream::once(async move { Ok::<_, Infallible>(vec![b'x'; limit + 1]) })
@@ -49,26 +45,16 @@ async fn media_proxies_refuse_remote_dns_proxies_without_connecting() {
         .proxies
         .insert("all".into(), format!("http://{address}"));
     let app = router(AppState::new(Searcher::new(settings).unwrap()));
-    for (uri, expected) in [
-        (
-            image_proxy::proxied_url("", "media-test", &format!("{origin}/image")),
-            StatusCode::BAD_GATEWAY,
-        ),
-        (
-            favicons::favicon_url("", "media-test", &origin),
-            StatusCode::NOT_FOUND,
-        ),
-    ] {
-        let response = tokio::time::timeout(
-            Duration::from_secs(2),
-            app.clone()
-                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()),
-        )
-        .await
-        .expect("media proxies must reject before the body ends")
-        .unwrap();
-        assert_eq!(response.status(), expected);
-    }
+    let uri = image_proxy::proxied_url("", "media-test", &format!("{origin}/image"));
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        app.clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()),
+    )
+    .await
+    .expect("media proxy must reject before the body ends")
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(requests.load(Ordering::SeqCst), 0);
     server.abort();
 }

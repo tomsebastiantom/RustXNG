@@ -529,6 +529,15 @@ async fn search_decodes_response_and_sends_params_and_headers() {
             tokenizer: Some("cl100k_base".into()),
             max_tokens: Some(512),
             include_raw_content: Some(true),
+            max_results: Some(10),
+            strict_engines: Some(true),
+            full: Some(true),
+            include_domains: Some(vec!["example.com".into(), "example.org".into()]),
+            exclude_domains: Some(vec!["ads.example.com".into()]),
+            strategy: Some("staged".into()),
+            timeout_limit: Some(2.5),
+            locale: Some("en-US".into()),
+            accept_language: Some("en-US".into()),
         })
         .await
         .unwrap();
@@ -577,6 +586,15 @@ async fn search_decodes_response_and_sends_params_and_headers() {
     assert_eq!(seen.query["tokenizer"], "cl100k_base");
     assert_eq!(seen.query["max_tokens"], "512");
     assert_eq!(seen.query["include_raw_content"], "1");
+    assert_eq!(seen.query["max_results"], "10");
+    assert_eq!(seen.query["strict_engines"], "1");
+    assert_eq!(seen.query["full"], "1");
+    assert_eq!(seen.query["include_domains"], "example.com,example.org");
+    assert_eq!(seen.query["exclude_domains"], "ads.example.com");
+    assert_eq!(seen.query["strategy"], "staged");
+    assert_eq!(seen.query["timeout_limit"], "2.5");
+    assert_eq!(seen.query["locale"], "en-US");
+    assert_eq!(seen.query["accept_language"], "en-US");
     // Builder headers reached the server on the request.
     assert_eq!(seen.authorization.as_deref(), Some("Bearer secret"));
     assert_eq!(seen.user_agent.as_deref(), Some("rustxng-test/0.7"));
@@ -617,6 +635,10 @@ async fn scrape_and_scrape_batch() {
             accept_language: Some("ja,en;q=0.8".into()),
             if_modified_since: Some("Wed, 01 Jan 2026 00:00:00 GMT".into()),
             if_none_match: Some("\"abc\"".into()),
+            chunk_tokens: Some(512),
+            chunk_overlap: Some(64),
+            tokenizer: Some("o200k_base".into()),
+            max_tokens: Some(1024),
         })
         .await
         .unwrap();
@@ -647,6 +669,10 @@ async fn scrape_and_scrape_batch() {
         "Wed, 01 Jan 2026 00:00:00 GMT"
     );
     assert_eq!(seen.query["if_none_match"], "\"abc\"");
+    assert_eq!(seen.query["chunk_tokens"], "512");
+    assert_eq!(seen.query["chunk_overlap"], "64");
+    assert_eq!(seen.query["tokenizer"], "o200k_base");
+    assert_eq!(seen.query["max_tokens"], "1024");
 
     let batch = client
         .scrape_batch(&ScrapeBatchRequest {
@@ -656,6 +682,10 @@ async fn scrape_and_scrape_batch() {
             ],
             formats: Some(vec!["markdown".into()]),
             max_chars: Some(50),
+            chunk_tokens: Some(256),
+            chunk_overlap: Some(0),
+            tokenizer: Some("cl100k_base".into()),
+            max_tokens: Some(2048),
             include_fingerprint: Some(true),
             ..Default::default()
         })
@@ -674,6 +704,10 @@ async fn scrape_and_scrape_batch() {
     assert_eq!(seen.body["formats"], json!(["markdown"]));
     assert_eq!(seen.body["max_chars"], 50);
     assert_eq!(seen.body["include_fingerprint"], true);
+    assert_eq!(seen.body["chunk_tokens"], 256);
+    assert_eq!(seen.body["chunk_overlap"], 0);
+    assert_eq!(seen.body["tokenizer"], "cl100k_base");
+    assert_eq!(seen.body["max_tokens"], 2048);
 }
 
 #[tokio::test]
@@ -693,6 +727,9 @@ async fn crawl_map_and_extract() {
             include_paths: Some(vec!["^/docs".into()]),
             exclude_paths: Some(vec!["/admin".into()]),
             include_sitemap: Some(true),
+            include_chunks: Some(true),
+            tokenizer: Some("cl100k_base".into()),
+            max_tokens: Some(2048),
             accept_language: Some("en".into()),
         })
         .await
@@ -715,11 +752,15 @@ async fn crawl_map_and_extract() {
     assert_eq!(seen.query["include_paths"], "^/docs");
     assert_eq!(seen.query["exclude_paths"], "/admin");
     assert_eq!(seen.query["include_sitemap"], "1");
+    assert_eq!(seen.query["include_chunks"], "1");
+    assert_eq!(seen.query["tokenizer"], "cl100k_base");
+    assert_eq!(seen.query["max_tokens"], "2048");
 
     let map = client
         .map(&MapQuery {
             url: "https://example.com/".into(),
             limit: Some(10),
+            include_seed_links: Some(false),
         })
         .await
         .unwrap();
@@ -729,6 +770,7 @@ async fn crawl_map_and_extract() {
     assert_eq!(map.urls[0].depth, 1);
     assert_eq!(map.urls[0].lastmod.as_deref(), Some("2026-01-01"));
     assert_eq!(stub.last().query["limit"], "10");
+    assert_eq!(stub.last().query["include_seed_links"], "0");
 
     let extract = client
         .extract(&ExtractQuery {
@@ -757,6 +799,7 @@ async fn research_get_for_basic_and_post_for_extended() {
             q: "rust async".into(),
             max_queries: Some(3),
             max_sources: Some(10),
+            include_evidence: Some(false),
             ..Default::default()
         })
         .await
@@ -772,6 +815,7 @@ async fn research_get_for_basic_and_post_for_extended() {
     assert_eq!(seen.query["q"], "rust async");
     assert_eq!(seen.query["max_queries"], "3");
     assert_eq!(seen.query["max_sources"], "10");
+    assert_eq!(seen.query["include_evidence"], "0");
 
     let report = client
         .research(&ResearchQuery {
@@ -781,6 +825,7 @@ async fn research_get_for_basic_and_post_for_extended() {
             max_requests: Some(20),
             timeout_secs: Some(60),
             max_tokens: Some(4096),
+            include_evidence: Some(true),
             tokenizer: Some("o200k_base".into()),
             ..Default::default()
         })
@@ -798,6 +843,7 @@ async fn research_get_for_basic_and_post_for_extended() {
     assert_eq!(seen.body["timeout_secs"], 60);
     assert_eq!(seen.body["max_tokens"], 4096);
     assert_eq!(seen.body["tokenizer"], "o200k_base");
+    assert_eq!(seen.body["include_evidence"], true);
     assert_eq!(seen.body["stream"], false);
 }
 
@@ -841,7 +887,8 @@ async fn research_round_trips_through_the_real_router() {
         assert_eq!(report.question, "rust ownership");
         assert_eq!(report.sources[0].url, "https://docs.example/ownership");
         assert_eq!(report.extra["depth"], depth);
-        assert_eq!(report.extra["status"], "complete");
+        assert_eq!(report.status.as_deref(), Some("complete"));
+        assert!(report.budget_usage.is_some());
 
         let events = client.research_stream(query).await.unwrap();
         let names: Vec<&str> = events.iter().map(|event| event.event.as_str()).collect();
@@ -931,6 +978,21 @@ async fn error_statuses_map_to_api_error() {
         }
         other => panic!("expected ClientError::Api, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn research_stream_rejects_non_json_and_non_sse_responses() {
+    let base = spawn_app(Router::new().route(
+        "/research",
+        get(|| async { axum::response::Html("<html>upstream login</html>") }),
+    ))
+    .await;
+    let client = RustXngClient::new(base).unwrap();
+    let error = client
+        .research_stream_each(&ResearchQuery::default(), |_| panic!("unexpected event"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ClientError::Stream(message) if message.contains("text/html")));
 }
 
 #[tokio::test]
@@ -1206,4 +1268,85 @@ async fn response_bodies_are_capped() {
         }
         other => panic!("expected ClientError::Api, got {other:?}"),
     }
+}
+
+/// Serves one JSON body with the given status and `Content-Type`.
+async fn spawn_typed(status: StatusCode, content_type: Option<&'static str>) -> RustXngClient {
+    let handler = move || async move {
+        let body = json!({
+            "ready": status == StatusCode::OK,
+            "query": "q",
+            "number_of_results": 0,
+            "results": []
+        });
+        let mut response = Response::builder().status(status);
+        if let Some(content_type) = content_type {
+            response = response.header(header::CONTENT_TYPE, content_type);
+        }
+        response.body(Body::from(body.to_string())).unwrap()
+    };
+    let app = Router::new()
+        .route("/readyz", get(handler))
+        .route("/search", get(handler));
+    RustXngClient::new(spawn_app(app).await).unwrap()
+}
+
+#[tokio::test]
+async fn json_answers_require_a_json_media_type() {
+    for content_type in [
+        "application/json",
+        "Application/JSON; charset=utf-8",
+        "application/problem+json",
+    ] {
+        let client = spawn_typed(StatusCode::OK, Some(content_type)).await;
+        client.search(&SearchQuery::default()).await.unwrap();
+        assert!(client.readyz().await.unwrap().ready, "{content_type}");
+    }
+    let rejected = |error: ClientError| {
+        assert!(
+            matches!(&error, ClientError::Decode(cause) if cause.to_string().contains("media type")),
+            "{error:?}"
+        );
+    };
+    for content_type in [Some("text/html"), Some("application/jsonp"), None] {
+        let client = spawn_typed(StatusCode::OK, content_type).await;
+        rejected(client.search(&SearchQuery::default()).await.unwrap_err());
+        rejected(client.readyz().await.unwrap_err());
+        let client = spawn_typed(StatusCode::SERVICE_UNAVAILABLE, content_type).await;
+        rejected(client.readyz().await.unwrap_err());
+    }
+}
+
+#[tokio::test]
+async fn readiness_fields_default_when_an_older_server_omits_them() {
+    let stub = Stub::default();
+    let client = RustXngClient::new(spawn(stub).await).unwrap();
+    let older = client.readyz().await.unwrap();
+    assert_eq!(older.settings_schema_version, None);
+    assert!(older.degraded.is_empty());
+    assert!(older.engine_status.is_empty());
+
+    let handler = || async {
+        Json(json!({
+            "ready": true,
+            "settings_schema_version": 1,
+            "degraded": ["the local index could not be opened"],
+            "engine_status": [{
+                "engine": "mwmbl",
+                "available": false,
+                "suspended": false,
+                "resting": false,
+                "circuit": "open"
+            }]
+        }))
+    };
+    let base = spawn_app(Router::new().route("/readyz", get(handler))).await;
+    let newer = RustXngClient::new(base).unwrap().readyz().await.unwrap();
+    assert_eq!(newer.settings_schema_version, Some(1));
+    assert_eq!(newer.degraded, ["the local index could not be opened"]);
+    assert_eq!(newer.engine_status.len(), 1);
+    assert_eq!(newer.engine_status[0].engine, "mwmbl");
+    assert!(!newer.engine_status[0].available);
+    assert_eq!(newer.engine_status[0].circuit, "open");
+    assert!(newer.extra.is_empty());
 }

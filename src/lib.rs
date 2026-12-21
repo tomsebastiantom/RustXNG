@@ -2,7 +2,8 @@
 //!
 //! SearXNG (https://github.com/searxng/searxng) is licensed AGPL-3.0-or-later.
 //! This crate is a derivative work and is distributed under the same license;
-//! see `LICENSE`, `NOTICE` and `docs/PORTING.md`.
+//! see `LICENSE`, `NOTICE` and
+//! <https://github.com/RustXNG/RustXNG/blob/main/docs/PORTING.md>.
 //!
 //! The crate is intentionally split into small modules that mirror the upstream
 //! layout so that the port stays easy to follow:
@@ -32,7 +33,6 @@ pub mod client;
 pub mod content;
 pub mod crawl;
 pub mod crawler;
-pub mod deep_research;
 pub mod diagnostics;
 pub mod engine;
 pub mod engines;

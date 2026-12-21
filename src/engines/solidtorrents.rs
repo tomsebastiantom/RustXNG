@@ -31,10 +31,6 @@ fn site_base(meta: &EngineMeta) -> &str {
         .trim_end_matches('/')
 }
 
-fn is_http(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 /// SolidTorrents, the HTML search page.
 pub struct SolidTorrents {
     meta: EngineMeta,
@@ -92,7 +88,7 @@ impl Engine for SolidTorrents {
             let Some(url) = absolute_url(&href, base) else {
                 continue;
             };
-            if !is_http(&url) {
+            if !is_http_url(&url) {
                 continue;
             }
             let stats = children(item, "div.stats div");

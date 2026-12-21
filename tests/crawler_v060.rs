@@ -5,11 +5,15 @@ use rustxng::crawl::{
 };
 use rustxng::crawler::adaptive::{AdaptivePolicy, StorageBudget, StorageVerdict};
 use rustxng::crawler::frontier::{
-    CrawlSource, FrontierEntry, MAX_CHECKPOINT_BYTES, PriorityFrontier, compute_priority,
+    CrawlSource, FRONTIER_FILE, FrontierEntry, MAX_CHECKPOINT_BYTES, PriorityFrontier,
+    compute_priority, frontier_checkpoint_names, is_frontier_checkpoint_name, scoped_frontier_file,
+    seed_scope_digest,
 };
 use rustxng::crawler::metadata::{ChangeOutcome, URL_META_FILE, UrlMetaStore};
 use rustxng::crawler::politeness::HostPoliteness;
-use rustxng::localindex::schedule::{SCHEDULE_FILE, Schedule};
+use rustxng::localindex::schedule::{
+    SCHEDULE_FILE, Schedule, lock_schedule, schedule_lock_path, try_lock_schedule,
+};
 use scraper::Html;
 use url::Url;
 
@@ -414,14 +418,14 @@ fn adaptive_schedule_loads_legacy_state_and_persists_new_intervals() {
     assert_eq!(state.next_due, 150);
     assert_eq!(state.adaptive_interval_secs, None);
     assert_eq!(state.last_change_rate, None);
-    state.record_adaptive_success(200, 100, 0, 10);
+    state.record_adaptive_success(180, 200, 100, 0, 10);
     assert_eq!(state.adaptive_interval_secs, Some(400));
     assert_eq!(state.next_due, 600);
-    state.record_adaptive_success(600, 100, 10, 10);
+    state.record_adaptive_success(590, 600, 100, 10, 10);
     assert_eq!(state.adaptive_interval_secs, Some(50));
     assert_eq!(state.last_change_rate, Some(1.0));
     assert_eq!(state.next_due, 650);
-    state.record_adaptive_success(650, 100, 0, 0);
+    state.record_adaptive_success(640, 650, 100, 0, 0);
     assert_eq!(state.next_due, 700);
     schedule.save(dir.path()).unwrap();
     assert_eq!(Schedule::load(dir.path()).unwrap(), schedule);
@@ -547,4 +551,141 @@ fn url_metadata_caps_bytes_and_strings() {
             .to_string()
             .contains("string exceeds")
     );
+}
+
+#[test]
+fn scoped_frontier_checkpoints_carry_a_normalized_validated_scope_digest() {
+    let seeds = vec![
+        "https://EXAMPLE.test/docs/a#fragment".to_string(),
+        "https://example.test/docs/a".to_string(),
+        "https://example.test/docs/b".to_string(),
+    ];
+    let reordered = vec![
+        "https://example.test/docs/b".to_string(),
+        "https://example.test/docs/a".to_string(),
+    ];
+    let digest = seed_scope_digest(None, &seeds, false);
+    assert_eq!(digest, seed_scope_digest(None, &reordered, false));
+    assert_ne!(digest, seed_scope_digest(None, &reordered, true));
+    assert_ne!(digest, seed_scope_digest(Some("site"), &reordered, false));
+    assert_eq!(digest.len(), 64);
+
+    let file = scoped_frontier_file(&digest);
+    assert!(file.len() <= 96);
+    assert!(is_frontier_checkpoint_name(&file));
+    assert!(is_frontier_checkpoint_name(FRONTIER_FILE));
+    assert!(!is_frontier_checkpoint_name(
+        "crawl-frontier-sha256-ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789.json"
+    ));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(&file);
+    let frontier = PriorityFrontier::new(2);
+    frontier.save_checkpoint_scoped(&path, &digest).unwrap();
+    let (_, loaded_digest) = PriorityFrontier::load_checkpoint_with_scope(&path).unwrap();
+    assert_eq!(loaded_digest.as_deref(), Some(digest.as_str()));
+    assert_eq!(frontier_checkpoint_names(dir.path()).unwrap(), [file]);
+    assert!(
+        frontier
+            .save_checkpoint_scoped(&path, "not-a-digest")
+            .is_err()
+    );
+
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    json["scope_digest"] = "X".repeat(64).into();
+    fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    assert!(PriorityFrontier::load_checkpoint(&path).is_err());
+
+    let frontier = PriorityFrontier::new(2);
+    frontier.save_checkpoint(&path).unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    json["version"] = 1.into();
+    json["scope_digest"] = "a".repeat(64).into();
+    fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    assert!(PriorityFrontier::load_checkpoint(&path).is_err());
+}
+
+#[test]
+fn oversized_http_validators_are_dropped_before_metadata_is_recorded() {
+    let url = "https://example.test/";
+    let policy = AdaptivePolicy::default();
+    let mut store = UrlMetaStore::default();
+    store.record_check(
+        url,
+        10,
+        42,
+        Some("x".repeat(8193)),
+        Some("y".repeat(8193)),
+        false,
+        None,
+        &policy,
+    );
+    let meta = store.get(url).unwrap();
+    assert_eq!(meta.etag, None);
+    assert_eq!(meta.last_modified, None);
+
+    store.record_check(
+        url,
+        20,
+        42,
+        Some("x".repeat(8192)),
+        Some("y".repeat(8192)),
+        false,
+        None,
+        &policy,
+    );
+    let meta = store.get(url).unwrap();
+    assert_eq!(meta.etag.as_deref(), Some("x".repeat(8192).as_str()));
+    assert_eq!(
+        meta.last_modified.as_deref(),
+        Some("y".repeat(8192).as_str())
+    );
+}
+
+#[test]
+fn adaptive_success_uses_the_actual_start_time_and_newer_failed_attempts() {
+    let mut schedule = Schedule::default();
+    let state = schedule.plan_site("example", 100, 100);
+    state.record_adaptive_success(180, 200, 100, 0, 10);
+    assert_eq!(state.last_attempt, Some(180));
+    assert_eq!(state.last_success, Some(200));
+    assert_eq!(state.next_due, 600);
+
+    schedule.record_failure("example", 100, 500, 510);
+    schedule.plan_site("example", 30, 520);
+    let state = schedule.get("example").unwrap();
+    assert_eq!(
+        state.next_due, 540,
+        "the delay counts from the end of the newer failed attempt, not the stale success"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_schedule_lock_refuses_a_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = dir.path().join("index");
+    let target = dir.path().join("target");
+    fs::write(&target, "").unwrap();
+    std::os::unix::fs::symlink(&target, schedule_lock_path(&index).unwrap()).unwrap();
+    assert!(lock_schedule(&index).is_err());
+}
+
+#[test]
+fn the_schedule_lock_excludes_a_second_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = dir.path().join("index");
+    let locked = lock_schedule(&index).unwrap();
+    let path = schedule_lock_path(&index).unwrap();
+    assert_eq!(path.file_name().unwrap(), ".index.schedule.lock");
+    assert!(!path.starts_with(&index), "{path:?}");
+    assert!(try_lock_schedule(&index).is_err());
+    let second = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    assert!(second.try_lock().is_err());
+    drop(locked);
+    assert!(second.try_lock().is_ok());
 }

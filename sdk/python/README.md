@@ -54,8 +54,7 @@ with RustXNGClient(base_url="http://127.0.0.1:29483", timeout=30.0) as client:
     report = client.research("rust async runtimes", max_queries=3, max_sources=10)
     print(report.report, [s.url for s in report.sources])
 
-    # Streaming variant: yields {"event": ..., "data": ...} dicts parsed from
-    # the SSE frames (query / source / report / done ...).
+    # Each SSE frame yields an event and data. The `done` event carries the final report.
     for event in client.research_stream("rust async runtimes"):
         print(event["event"], event["data"])
 ```

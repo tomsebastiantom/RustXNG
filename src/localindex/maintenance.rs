@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tantivy::collector::Count;
+use tantivy::collector::TopDocs;
 use tantivy::directory::{
     Directory, DirectoryLock, INDEX_WRITER_LOCK, META_LOCK, ManagedDirectory, MmapDirectory,
 };
@@ -16,12 +16,14 @@ use tantivy::query::TermQuery;
 use tantivy::schema::{IndexRecordOption, Value};
 use tantivy::{Index, IndexWriter, ReloadPolicy, TantivyDocument, Term};
 
-use crate::crawler::frontier::{FRONTIER_FILE, PriorityFrontier};
+use crate::crawler::frontier::{
+    PriorityFrontier, frontier_checkpoint_names, is_frontier_checkpoint_name,
+};
 
 use super::files::{LimitedString, limited_string, open_checked, open_regular, read_bounded};
-use super::schedule::SCHEDULE_FILE;
+use super::schedule::{SCHEDULE_FILE, SCHEDULE_LOCK_FILE, try_lock_schedule};
 use super::schema::{Fields, INDEX_META_FILE, IndexMeta, SCHEMA_VERSION};
-use super::vector::{VECTORS_FILE, VectorStore};
+use super::vector::{VECTORS_FILE, VectorStore, embedding_input, input_fingerprint};
 use super::{LocalIndex, Page, commit_writer, indexed_now, new_writer, tokenizer};
 
 /// Lists the files of a backup with their checksums.
@@ -35,7 +37,7 @@ const BACKUP_FORMAT_VERSION: u32 = 1;
 const TANTIVY_META: &str = "meta.json";
 const TANTIVY_MANAGED: &str = ".managed.json";
 /// Optional files that belong to an index without being part of it.
-const SIDECARS: [&str; 4] = [SCHEDULE_FILE, URL_META_FILE, VECTORS_FILE, FRONTIER_FILE];
+const SIDECARS: [&str; 3] = [SCHEDULE_FILE, URL_META_FILE, VECTORS_FILE];
 const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_INDEX_JSON_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_BACKUP_FILES: usize = 50_000;
@@ -67,7 +69,7 @@ pub struct CompactReport {
 /// One file of a backup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupFile {
-    #[serde(deserialize_with = "limited_string::<_, 64>")]
+    #[serde(deserialize_with = "limited_string::<_, 96>")]
     pub name: String,
     pub bytes: u64,
     #[serde(deserialize_with = "limited_string::<_, 64>")]
@@ -216,13 +218,27 @@ impl LocalIndex {
             return Err(format!("backup destination {dest:?} is not empty"));
         }
         let _operation_lock = lock_operation(&dest)?;
-        let staging = Staging::create(&dest, "backup")?;
-        let mut files = self.copy_commit(&staging.path)?;
-        files.extend(copy_sidecars(&self.path, &staging.path)?);
-        if let Some(file) = copy_optional(&self.path, &staging.path, INDEX_META_FILE)? {
-            files.push(file);
+        let mut snapshot = None;
+        for _ in 0..20 {
+            let staging = Staging::create(&dest, "backup")?;
+            let mut backup_budget = MAX_BACKUP_BYTES;
+            let (mut files, commit) = self.copy_commit(&staging.path, &mut backup_budget)?;
+            let sidecars = copy_sidecars(&self.path, &staging.path, &mut backup_budget, true)?;
+            files.extend(sidecars.clone());
+            files.sort_by(|left, right| left.name.cmp(&right.name));
+            let sidecars_unchanged = current_sidecars(&self.path, true)
+                .map(|current| current == sidecars)
+                .unwrap_or(false);
+            if self.read_commit_raw().ok().as_ref() == Some(&commit) && sidecars_unchanged {
+                snapshot = Some((staging, files));
+                break;
+            }
         }
-        files.sort_by(|left, right| left.name.cmp(&right.name));
+        let Some((staging, files)) = snapshot else {
+            return Err(
+                "the index changed too often during backup for a consistent snapshot".to_string(),
+            );
+        };
 
         let report = Self::verify_dir(&staging.path)?;
         if !report.ok {
@@ -253,7 +269,11 @@ impl LocalIndex {
     }
 
     /// Copies the segments and Tantivy metadata of one commit.
-    fn copy_commit(&self, dest: &Path) -> Result<Vec<BackupFile>, String> {
+    fn copy_commit(
+        &self,
+        dest: &Path,
+        budget: &mut u64,
+    ) -> Result<(Vec<BackupFile>, Vec<u8>), String> {
         let directory = self.index.directory();
         // Keeps every process from deleting the segments being copied.
         let _lock = lock_meta(directory)?;
@@ -263,16 +283,26 @@ impl LocalIndex {
         for path in segments.list_segment_files() {
             let name = path.to_string_lossy().into_owned();
             // Segments without deletions list a file that does not exist.
-            if let Some(file) = copy_optional(&self.path, dest, &name)? {
+            if let Some(file) = copy_optional(&self.path, dest, &name, Some(&mut *budget))? {
                 files.push(file);
                 names.insert(name);
             }
         }
-        files.push(write_hashed(dest, TANTIVY_META, &meta)?);
+        files.push(write_hashed(dest, TANTIVY_META, &meta, Some(&mut *budget))?);
         let managed = serde_json::to_vec(&names)
             .map_err(|error| format!("serialise {TANTIVY_MANAGED}: {error}"))?;
-        files.push(write_hashed(dest, TANTIVY_MANAGED, &managed)?);
-        Ok(files)
+        files.push(write_hashed(
+            dest,
+            TANTIVY_MANAGED,
+            &managed,
+            Some(&mut *budget),
+        )?);
+        Ok((files, meta))
+    }
+
+    fn read_commit_raw(&self) -> Result<Vec<u8>, String> {
+        read_bounded(&self.path.join(TANTIVY_META), MAX_INDEX_JSON_BYTES)
+            .map_err(|error| format!("read commit: {error}"))
     }
 
     /// The raw commit file with its parsed content.
@@ -308,13 +338,15 @@ impl LocalIndex {
         let target = resolve(target_dir)?;
         reject_overlap(&backup, &target)?;
         let manifest = read_manifest(&backup)?;
+        // Taken before the operation lock, in the order a planned crawl does.
+        let _schedule_lock = try_lock_schedule(&target)?;
         let _operation_lock = lock_operation(&target)?;
         if !is_missing_or_empty(&target)? && !looks_like_index(&target) {
             return Err(format!("{target:?} is not empty and not an index"));
         }
         let staging = Staging::create(&target, "restore")?;
         for file in &manifest.files {
-            let copied = copy_file(&backup, &staging.path, &file.name, Some(file.bytes))?;
+            let copied = copy_file(&backup, &staging.path, &file.name, Some(file.bytes), None)?;
             if copied != *file {
                 return Err(format!(
                     "backup file {:?} does not match its checksum",
@@ -363,6 +395,7 @@ impl LocalIndex {
     /// pages are crawled again.
     pub fn migrate(dir: &Path) -> Result<MigrateReport, String> {
         let source = resolve(dir)?;
+        let _schedule_lock = try_lock_schedule(&source)?;
         let _operation_lock = lock_operation(&source)?;
         let index = open_index(&source)??;
         let lock = lock_writer(&source)?;
@@ -398,7 +431,8 @@ impl LocalIndex {
             meta.migrated_at = Some(now);
             meta.save(&staging.path)?;
         }
-        copy_sidecars(&source, &staging.path)?;
+        let mut migration_budget = MAX_BACKUP_BYTES;
+        copy_sidecars(&source, &staging.path, &mut migration_budget, false)?;
         let after = Self::verify_dir(&staging.path)?;
         if !after.ok {
             return Err(format!(
@@ -529,10 +563,17 @@ fn verify_index(path: &Path, index: &Index) -> VerifyReport {
             Err(error) => report.errors.push(error),
         }
     }
-    if let Err(error) = PriorityFrontier::load_checkpoint(&path.join(FRONTIER_FILE))
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        report.errors.push(error.to_string());
+    match frontier_checkpoint_names(path) {
+        Ok(names) => {
+            for name in names {
+                if let Err(error) = PriorityFrontier::load_checkpoint(&path.join(&name)) {
+                    report.errors.push(error.to_string());
+                }
+            }
+        }
+        Err(error) => report
+            .errors
+            .push(format!("list crawl checkpoints: {error}")),
     }
     let vectors = VectorStore::open(path).unwrap_or_else(|error| {
         report.errors.push(error);
@@ -619,20 +660,43 @@ fn check_documents(
         }
     }
     let mut orphans = 0_usize;
+    let mut stale = 0_usize;
     for url in vectors.iter().flat_map(VectorStore::urls) {
         let query = TermQuery::new(
             Term::from_field_text(fields.url, url),
             IndexRecordOption::Basic,
         );
         let found = searcher
-            .search(&query, &Count)
+            .search(&query, &TopDocs::with_limit(1).order_by_score())
             .map_err(|error| format!("find document: {error}"))?;
-        orphans += usize::from(found == 0);
+        let Some((_, address)) = found.first() else {
+            orphans += 1;
+            continue;
+        };
+        let Some(Some(expected)) = vectors.as_ref().and_then(|store| store.fingerprint(url)) else {
+            continue;
+        };
+        let document: TantivyDocument = searcher
+            .doc(*address)
+            .map_err(|error| format!("doc: {error}"))?;
+        let text = |field| {
+            document
+                .get_first(field)
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+        };
+        let input = embedding_input(text(fields.title), text(fields.snippet), text(fields.body));
+        stale += usize::from(input_fingerprint(&input) != expected);
     }
     if orphans > 0 {
         report
             .warnings
             .push(format!("{orphans} vectors belong to pages not indexed"));
+    }
+    if stale > 0 {
+        report
+            .warnings
+            .push(format!("{stale} vectors no longer match their pages"));
     }
     Ok(())
 }
@@ -710,6 +774,7 @@ fn validate_manifest(manifest: &BackupManifest) -> Result<(), String> {
     for file in &manifest.files {
         if ![TANTIVY_META, TANTIVY_MANAGED, INDEX_META_FILE].contains(&file.name.as_str())
             && !SIDECARS.contains(&file.name.as_str())
+            && !is_frontier_checkpoint_name(&file.name)
             && !is_segment_file(&file.name)
         {
             return Err(format!("unsafe file name in backup: {:?}", file.name));
@@ -886,6 +951,8 @@ fn remove_old_index(dir: &Path) -> bool {
         let name = name.to_str()?;
         let known = [TANTIVY_META, TANTIVY_MANAGED, INDEX_META_FILE].contains(&name)
             || SIDECARS.contains(&name)
+            || is_frontier_checkpoint_name(name)
+            || name == SCHEDULE_LOCK_FILE
             || [&*INDEX_WRITER_LOCK, &*META_LOCK]
                 .iter()
                 .any(|lock| lock.filepath == Path::new(name))
@@ -937,18 +1004,73 @@ fn directory_bytes(path: &Path) -> Result<u64, String> {
     Ok(total)
 }
 
-fn copy_sidecars(source: &Path, dest: &Path) -> Result<Vec<BackupFile>, String> {
+fn sidecar_names(source: &Path, include_index_meta: bool) -> Result<Vec<String>, String> {
+    let mut names: Vec<String> = SIDECARS.map(String::from).into();
+    if include_index_meta {
+        names.push(INDEX_META_FILE.to_string());
+    }
+    names.extend(
+        frontier_checkpoint_names(source)
+            .map_err(|error| format!("list crawl checkpoints: {error}"))?,
+    );
+    names.retain(|name| source.join(name).symlink_metadata().is_ok());
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+fn copy_sidecars(
+    source: &Path,
+    dest: &Path,
+    budget: &mut u64,
+    include_index_meta: bool,
+) -> Result<Vec<BackupFile>, String> {
     let mut files = Vec::new();
-    for name in SIDECARS {
-        files.extend(copy_optional(source, dest, name)?);
+    for name in sidecar_names(source, include_index_meta)? {
+        files.extend(copy_optional(source, dest, &name, Some(&mut *budget))?);
     }
     Ok(files)
 }
 
-fn copy_optional(source: &Path, dest: &Path, name: &str) -> Result<Option<BackupFile>, String> {
+fn current_sidecars(source: &Path, include_index_meta: bool) -> Result<Vec<BackupFile>, String> {
+    let mut files = Vec::new();
+    for name in sidecar_names(source, include_index_meta)? {
+        let path = source.join(&name);
+        let reader = open_regular(&path).map_err(|error| format!("read {path:?}: {error}"))?;
+        let bytes = reader
+            .metadata()
+            .map_err(|error| format!("stat {path:?}: {error}"))?
+            .len();
+        let mut reader = reader;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0; 128 * 1024];
+        loop {
+            let read = reader
+                .read(&mut buffer)
+                .map_err(|error| format!("read {path:?}: {error}"))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        files.push(BackupFile {
+            name,
+            bytes,
+            sha256: crate::engine::util::hex_encode(&hasher.finalize()),
+        });
+    }
+    Ok(files)
+}
+
+fn copy_optional(
+    source: &Path,
+    dest: &Path,
+    name: &str,
+    budget: Option<&mut u64>,
+) -> Result<Option<BackupFile>, String> {
     match std::fs::symlink_metadata(source.join(name)) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        _ => copy_file(source, dest, name, None).map(Some),
+        _ => copy_file(source, dest, name, None, budget).map(Some),
     }
 }
 
@@ -957,6 +1079,7 @@ fn copy_file(
     dest: &Path,
     name: &str,
     declared: Option<u64>,
+    budget: Option<&mut u64>,
 ) -> Result<BackupFile, String> {
     let from = source.join(name);
     let to = dest.join(name);
@@ -970,6 +1093,12 @@ fn copy_file(
         return Err(format!(
             "backup file {name:?} does not match its checksum size"
         ));
+    }
+    if let Some(remaining) = budget {
+        if expected > *remaining {
+            return Err("backup exceeds the 4 GiB byte budget".to_string());
+        }
+        *remaining -= expected;
     }
     let mut reader = reader.take(expected + 1);
     let mut writer = File::create_new(&to).map_err(|error| format!("create {to:?}: {error}"))?;
@@ -1001,21 +1130,29 @@ fn copy_file(
     Ok(BackupFile {
         name: name.to_string(),
         bytes,
-        sha256: hex(&hasher.finalize()),
+        sha256: crate::engine::util::hex_encode(&hasher.finalize()),
     })
 }
 
-fn write_hashed(dest: &Path, name: &str, content: &[u8]) -> Result<BackupFile, String> {
+fn write_hashed(
+    dest: &Path,
+    name: &str,
+    content: &[u8],
+    budget: Option<&mut u64>,
+) -> Result<BackupFile, String> {
+    if let Some(remaining) = budget {
+        let bytes = content.len() as u64;
+        if bytes > *remaining {
+            return Err("backup exceeds the 4 GiB byte budget".to_string());
+        }
+        *remaining -= bytes;
+    }
     write_atomic(&dest.join(name), content)?;
     Ok(BackupFile {
         name: name.to_string(),
         bytes: content.len() as u64,
-        sha256: hex(&Sha256::digest(content)),
+        sha256: crate::engine::util::hex_encode(&Sha256::digest(content)),
     })
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 pub(super) fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
@@ -1094,8 +1231,7 @@ pub(super) fn lock_operation(path: &Path) -> Result<File, String> {
             .truncate(false),
     )
     .map_err(|error| format!("open operation lock {lock:?}: {error}"))?;
-    file.try_lock()
-        .map_err(|error| format!("lock index writer {path:?}: {error}"))?;
+    try_lock_with_grace(&file).map_err(|error| format!("lock index writer {path:?}: {error}"))?;
     let recovery = sibling(path, "rxng-recovery")?;
     match recovery.symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(file),
@@ -1103,6 +1239,20 @@ pub(super) fn lock_operation(path: &Path) -> Result<File, String> {
         Ok(_) => Err(format!(
             "an interrupted index replacement left the original at {recovery:?}"
         )),
+    }
+}
+
+/// Retries briefly: a concurrent fork can hold an inherited copy of the lock
+/// until its child reaches exec, which only looks like a second writer.
+fn try_lock_with_grace(file: &File) -> Result<(), std::fs::TryLockError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    loop {
+        match file.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
     }
 }
 
@@ -1210,5 +1360,39 @@ mod tests {
             std::fs::write(dir.path().join(TANTIVY_MANAGED), bytes).unwrap();
             assert!(validate_managed_file(dir.path()).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn backup_copy_budget_is_cumulative_and_checked_before_copying() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let dest = directory.path().join("dest");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(source.join("a"), "abc").unwrap();
+        std::fs::write(source.join("b"), "def").unwrap();
+        let mut remaining = 5;
+
+        let first = copy_file(&source, &dest, "a", None, Some(&mut remaining)).unwrap();
+        assert_eq!((first.bytes, remaining), (3, 2));
+        let error = copy_file(&source, &dest, "b", None, Some(&mut remaining)).unwrap_err();
+        assert!(error.contains("byte budget"), "{error}");
+        assert_eq!(remaining, 2);
+        assert!(
+            !dest.join("b").exists(),
+            "an over-budget file must be rejected before copying"
+        );
+    }
+
+    #[test]
+    fn sidecar_snapshots_detect_publication_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory
+            .path()
+            .join(crate::localindex::schedule::SCHEDULE_FILE);
+        std::fs::write(&path, "first").unwrap();
+        let first = current_sidecars(directory.path(), true).unwrap();
+        std::fs::write(&path, "second").unwrap();
+        assert_ne!(current_sidecars(directory.path(), true).unwrap(), first);
     }
 }

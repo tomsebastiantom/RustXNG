@@ -3,6 +3,127 @@
 
 このファイルの形式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に従います。バージョニング方針は本文末尾の「セマンティックバージョニング」を参照してください。
 
+## [1.2.0](https://github.com/RustXNG/RustXNG/compare/v1.1.0...v1.2.0) (2026-12-20)
+
+
+### Features
+
+* **mcp:** describe active profile and sources in instructions ([#195](https://github.com/RustXNG/RustXNG/issues/195)) ([c1cf1b1](https://github.com/RustXNG/RustXNG/commit/c1cf1b1f84db22680b60b273eca72fe138b23142))
+
+## [1.1.0](https://github.com/RustXNG/RustXNG/compare/v1.0.2...v1.1.0) (2026-12-20)
+
+
+### Features
+
+* **readyz:** add per-engine status without changing probe status codes ([#190](https://github.com/RustXNG/RustXNG/issues/190)) ([646467c](https://github.com/RustXNG/RustXNG/commit/646467cd575d9eadb01af0415d501830cc76857e))
+
+## [1.0.2](https://github.com/RustXNG/RustXNG/compare/v1.0.1...v1.0.2) (2026-12-20)
+
+
+### Bug Fixes
+
+* **alpinelinux:** percent-encode query text in search URL ([#188](https://github.com/RustXNG/RustXNG/issues/188)) ([b558510](https://github.com/RustXNG/RustXNG/commit/b5585108ff42c382acca56d3fcfdca024fc9d9e5))
+* **azure,bench:** escape KQL string literals and close spawned log handle ([#187](https://github.com/RustXNG/RustXNG/issues/187)) ([be8d73b](https://github.com/RustXNG/RustXNG/commit/be8d73bcd6f341cff9a3bd05020f7ef9449ef57e))
+
+## [1.0.1](https://github.com/RustXNG/RustXNG/compare/v1.0.0...v1.0.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **rank:** improve official-domain authority, mixed-script relevance, and page language detection ([339af4a](https://github.com/RustXNG/RustXNG/commit/339af4a6bfba446ff687cce4e814463baace2c55))
+* **results:** filter unmatched MDN-only results ([77bb1d6](https://github.com/RustXNG/RustXNG/commit/77bb1d6f078370afa0be93d03847cc07f139cf4f))
+
+## [1.0.0] - 2026-12-19
+
+### Stable Release
+
+* **First Stable Release (`v1.0.0`):** Promotes `v1.0.0-rc.4` to GA with frozen HTTP API (`docs/openapi.yaml`), MCP Streamable HTTP & stdio contracts (4 read-only tools), configuration schema (`settings_schema_version = 1`), Tantivy local index schema v4, Python/TypeScript/Rust SDKs, production deployment kit (`deploy/`), and signed multi-platform release supply chain (CycloneDX 1.5 SBOM attestation, aggregate `SHA256SUMS`, and build provenance).
+* **Hardening Summary (since `v0.70.1`):** Opt-in `db-engines` feature (`default = []`), dead-adapter/plugin/helper pruning (35 enabled / 178 total entries in `standard`), `locale` SSRF and initial URL destination guards, linear HTML nesting & attribute-count DoS guards, XML depth/node limits, socket read/write deadlines and per-IP connection cap, streaming `IdleTracker`, async `tokio-postgres` / bounded MySQL/MariaDB/SQLite/MongoDB/Valkey engines, `rustxng-index` origin+path-boundary pruning and `rustxng-wikidump` transfer/reaping guarantees, infobox image proxy signing, open-tab autocomplete cookie respect, and `POST /preferences` CSRF protection.
+* **Verified Release Candidate:** `v1.0.0-rc.4` passed all 16 CI jobs (Linux, macOS, Windows, ARM64, MSRV, no-default-features, MySQL integration, Playwright, Docker amd64/arm64, SDKs, site, security audit), full multi-arch release publication with attested CycloneDX SBOM, and all 15 offline benchmark floors (p50 0.58 ms, 2,528 RPS at C=16, 31.9 MiB RSS, nDCG@10 0.9173).
+
+## [1.0.0-rc.4] - 2026-12-19
+
+### Release Pipeline
+
+* **Container SBOM attestation:** Keep a `serialNumber` (a URN derived from the image digest) on the merged multi-platform CycloneDX document in `.github/workflows/docker.yml`. `actions/attest-sbom` recognizes CycloneDX only when `bomFormat`, `serialNumber` and `specVersion` are all present, so dropping it made the manifest job fail with `Unsupported SBOM format` in the previous candidates.
+
+### Bug Fixes
+
+* **PostgreSQL engine:** Run connect and query under one hard deadline on `tokio-postgres`, so a peer that accepts the connection and stays silent can no longer strand worker threads or exhaust the query permits; whole-second TCP keepalive timers fix connection failures with sub-second engine timeouts.
+* **MySQL engine:** Merge the injected `MAX_EXECUTION_TIME` bound into an existing optimizer hint block.
+* **Web:** Answer a stalled request body with a JSON error when the caller asked for JSON.
+* **Crawler index:** Retry the writer lock briefly so a descriptor inherited by a concurrent fork is not reported as a second writer.
+
+## [1.0.0-rc.3] - 2026-12-19
+
+### Release Pipeline
+
+* **Container SBOM attestation:** Keep top-level CycloneDX `components` when merging amd64 and arm64 Syft SBOMs in `.github/workflows/docker.yml` so `actions/attest-sbom` recognizes and attests the multi-arch image SBOM.
+
+## [1.0.0-rc.2] - 2026-12-19
+
+### Release Pipeline
+
+* **Container SBOM attestation:** Emit CycloneDX 1.5 (`cyclonedx-json@1.5`) from Syft in `.github/workflows/docker.yml` so `actions/attest-sbom` attests the multi-arch container image digest cleanly.
+
+## [1.0.0-rc.1] - 2026-12-19
+
+### Release Candidate
+
+* **First v1.0.0 Release Candidate:** Freezes the HTTP API (`docs/openapi.yaml`), MCP Streamable HTTP & stdio contracts, configuration schema (`settings_schema_version = 1`), Python/TypeScript/Rust SDK surfaces, production deployment kit (`deploy/`), and supply-chain attestation pipeline (CycloneDX SBOM, `SHA256SUMS`, SLSA provenance) ahead of v1.0.0 GA.
+* **Verified Offline Quality & Performance Baseline:** All 15 regression floors in `bench/harness/run.py` pass on the release binary (p50 0.58 ms, 2,528 RPS at C=16, 31.9 MiB RSS, nDCG@10 0.9173 across EN/JA/KO, 1.00 citation/conflict accuracy, 0.9737 extraction retention with 0.00 noise).
+
+## [0.95.1] - 2026-12-19
+
+### Security & Hardening
+
+* **HTML attribute DoS guard & socket write-stall protection:** Bounded per-tag attributes (256) and cumulative `<html>`/`<body>` attributes (512) before `html5ever` parsing to neutralize quadratic attribute deduplication, added a 30-second write-progress idle timeout and per-IP connection cap (128, /64 for IPv6) on the HTTP listener, and held `IdleTracker` guards across streaming response bodies.
+* **Web privacy & CSRF protection:** Signed infobox images through `/image_proxy` when enabled, kept open-tab autocomplete aligned with updated preference cookies, protected `POST /preferences` with `Origin`/`Sec-Fetch-Site` validation and `SameSite=Lax`, added baseline HTML security headers, and redacted `cache.url` credentials from config errors and local paths from `/about`.
+* **Database, crawler & wikidump hardening:** Switched `rustxng-index` scope pruning to URL origin + path-boundary matching, moved PostgreSQL/MongoDB onto shared runtimes with row/byte caps and explicit scalar decoding, switched MySQL/MariaDB to one-shot connections with stricter `MAX_EXECUTION_TIME` hint merging, clamped SQLite `busy_timeout` and opened read-only, bounded `valkey_server` connect/concurrency, and added transfer deadlines and child reaping to `rustxng-wikidump`.
+
+### Contracts, SDKs & Deployment
+
+* **OpenAPI, SDKs & Deploy Kit:** Documented `408`/`413`/`415`/`429` responses and separated `/autocompleter` query rules in `docs/openapi.yaml`, aligned Python/TypeScript `EvidenceBundle` schemas and added engine/plugin search overrides across all three SDKs, hardened `deploy/` manifests for single-replica MCP/Secret mounts and pinned image tags, improved `site/` ARIA tab keyboard navigation and 404/security headers, and fixed the Linux-only `SHA256SUMS` test on macOS CI.
+
+## [0.95.0](https://github.com/RustXNG/RustXNG/compare/v0.90.0...v0.95.0) (2026-12-19)
+
+### Stability & Hardening
+
+* **Hardened PostgreSQL, MySQL, SQLite & MongoDB engines:** Replaced the blocking `postgres` crate with async `tokio-postgres` under a single hard connect-plus-query timeout (closing silent sockets and releasing permits immediately on expiry), merged MySQL `MAX_EXECUTION_TIME` cleanly into existing optimizer hint blocks, rounded keepalive timers to whole seconds, and bounded concurrent offline DB queries per engine.
+* **Request-body timeouts & clean template overrides:** Enforced a 15-second request-body read deadline answering stalled bodies with `408` (JSON error envelope when requested) without wrapping response streams, and rendered per-request `theme` and `autocomplete` overrides directly via Askama template fields instead of post-render HTML string rewriting.
+* **Index lock resilience & cross-platform CI stability:** Added 300 ms retry window on local index writer locks to absorb brief fork-inherited descriptor overlap, relaxed the slow-runner research timeout bound on macOS, and tolerated asynchronous session eviction on duplicate HTTP `DELETE /mcp` requests on Windows.
+
+### Performance & Cleanup
+
+* **Removed unused `/favicon_proxy` route and deduplicated helpers:** Deleted the unused `src/web/favicons.rs` module and `/favicon_proxy` route, eliminated O(N) cache lock scans in favor of O(1) structures, shared capped HTTP body readers, and consolidated 69 duplicate `is_http_url` helpers, 4 `humanize_bytes` copies, and per-module hex encoders into `crate::engine::util` and crate-wide `hex_encode`.
+
+## [0.90.0](https://github.com/RustXNG/RustXNG/compare/v0.80.0...v0.90.0) (2026-12-19)
+
+### Performance & Cleanup
+
+* **Zero-copy response cache & RESP unification:** Shared `EngineResponse.body` via `Arc<Vec<u8>>` to eliminate multi-megabyte cache-store/hit copies, and consolidated duplicated Valkey/Redis RESP protocol helpers between `src/cache.rs` and `src/engines/valkey_server.rs`.
+* **Pruned unverified scrapers, broken plugins & unused crate features:** Removed 57 unverified/broken disabled scraper modules (75 `settings.toml` entries, 13,275 lines), 3 broken or no-op plugins (`ahmia_filter`, `infinite_scroll`, `tor_check`), dead XPath value helpers, and unused Cargo features (`quick-xml/serialize`, `reqwest/cookies`, `tantivy` default stemmer), while explicitly declaring `hyper-util` server features.
+
+### Security & Reliability
+
+* **Crawler multi-site prune safety:** Fixed global `--scope` filtering so non-matching sites disable pruning instead of falling back to host-wide deletion, unified per-site `[[site]].scope` overrides, and deferred overlapping per-site and shared-host scopes until every participating site completes discovery cleanly.
+* **Search deadlines, idle shutdown & bounded reads:** Propagated the absolute search deadline into local-index embedding blending and final reranking, replaced timestamp-only idle tracking with an RAII active-request guard (`IdleTracker`) so long-running requests are never interrupted mid-flight, and removed the dead unbounded `response.bytes()` branch in `src/network.rs`.
+* **Release pipeline & cross-platform CI fixes:** Eliminated the `SHA256SUMS.tmp` self-hashing race by writing outside `dist/`, serialized stable release alias promotion via a repository-wide `release-publish` concurrency group, validated existing RC `isPrerelease` flags, added historical pre-SBOM release cutoff handling with round-trip checksum tests, tightened SemVer tag parsing to ASCII digits, preserved Windows/Playwright child environment variables and `TEMP`/`TMP` profile isolation for the JS page renderer, and added Poppler to the MariaDB CI job.
+
+## [0.80.0](https://github.com/RustXNG/RustXNG/compare/v0.70.1...v0.80.0) (2026-12-19)
+
+### Features
+
+* **Opt-in database engines & dead-adapter cleanup:** Moved database engine drivers (`postgresql`, `mysql_server`, `mariadb_server`, `sqlite`, `mongodb`) behind the opt-in `db-engines` Cargo feature, shrinking default binary dependencies and build footprint while pruning broken adapters.
+* **Prerelease (`-rc.N`) release pipeline:** Extended `tools/release_tools.py`, `tools/release_state.py`, and `.github/workflows/release.yml` to support `vMAJOR.MINOR.PATCH-rc.N` tags as verified GitHub prereleases without mutating `:latest` or stable release aliases.
+* **Production deploy kit & reproducible benchmark harness:** Added production deployment presets, supply-chain attestation fixes, and the offline reproducible benchmark harness (`bench/harness/`).
+
+### Security & Reliability
+
+* **Hostile content & crawler integrity:** Bounded HTML/XML/JSON parsing and HTML nesting depth in both web extraction and `rustxng-index`, tightened storage budgets, deferred shared-host pruning without explicit scope, tracked `rel=nofollow` anchors during prune eligibility, and closed index pruning, locking, and truncation gaps.
+* **Server, search deadlines & offline isolation:** Hardened graceful shutdown and request handling, enforced search deadlines while preserving research provenance, kept `local_only` mode strictly offline across web routes, autocompleter, and SDKs, and tightened OpenAPI and client contracts.
+* **Documentation & repository hygiene:** Removed stale docs/scripts, regenerated `docs/providers.csv`, corrected factual drift, and cleaned comment hygiene.
+
 ## [0.70.1](https://github.com/RustXNG/RustXNG/compare/v0.70.0...v0.70.1) (2026-12-18)
 
 ### Bug Fixes

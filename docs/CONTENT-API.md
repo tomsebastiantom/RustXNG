@@ -16,9 +16,10 @@ curl --fail --get 'http://127.0.0.1:29483/map' \
 
 1. `robots.txt` の `Sitemap:` 宣言（HTTP 取得。無くても失敗しない）
 2. sitemap index の入れ子（上限 32 ファイル）
-3. どれも URL を返さなかった場合だけ、シードページの `<a href>`
+3. どれも URL を返さなかった場合だけ、シードページの `<a href>`（`include_seed_links=0` で無効化可）
 
 URL は正規化（フラグメント・追跡パラメータを除去）し、シードの origin に限定し、重複を除く。
+同時実行スロットが埋まっている場合はキュー待ち上限後に `503` JSON エラーを返す。
 
 ```json
 {
@@ -67,6 +68,8 @@ curl --fail --get 'http://127.0.0.1:29483/extract' \
 
 値はページにあるものだけで、推測はしない。各レコードは `source` と `path` を持ち、
 どの要素から来たかを追える。`@graph` は 1 ノード 1 レコードに展開する。
+構造化抽出には 1 レコード最大 256 フィールド・キー長 256 文字・JSON 深さ 32・ページ合計 1 MiB の上限があり、
+同時実行スロット超過時は `503` JSON エラーを返す。
 
 ## `/scrape` — ページを 1 回取得して必要な形で返す
 
@@ -227,10 +230,16 @@ allowed_hosts = ["search.example.org"]
 auth_token = "long-random-secret"
 ```
 
-有効にすると HTTP リスナーに `/mcp` が生え、stdio 版と同じツール（`search` /
-`read_page` / `scrape_page`）を Streamable HTTP で提供する。
+有効にすると HTTP リスナーに `/mcp` が生え、stdio 版と同じ 4 つのツール（`search` /
+`read_page` / `scrape_page` / `research`）を Streamable HTTP で提供する。
 `scrape_page` は検索が返した URL を 1 回取得し、構造化 Markdown・メタデータ・
 リンク・fingerprint を返す（HTTP `/scrape` の MCP 版）。
+`research` は質問を 1 回の呼び出しで調査する（HTTP `/research` の MCP 版）。
+`max_queries` 1〜10（既定 4）の検索計画・本文取得を行い、重複を除いた出典を
+良い順に返す。`depth` 2 以上では構造化レコード・追加検索・根拠（evidence）が加わり、
+3 ではサイトマップ由来の関連 URL も返る。`max_sources` は出典数（1〜20）、
+`max_tokens` と `tokenizer` は構造化 JSON のトークン上限（0 はサーバー既定値）で、
+予算切れ時は `stop_reason` 付きの部分レポートが返る。同時実行超過はキューせず拒否される。
 ツール応答の集計上限として `links` は 200 件・`records` は 50 件までで、
 切り詰め時は `truncated` が立つ。
 

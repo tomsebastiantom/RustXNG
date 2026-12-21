@@ -1,0 +1,6 @@
+<script>
+(function () {
+  var preference = document.cookie.match(/(?:^|;\s*)theme=(simple|auto|dark|black)(?:;|$)/);
+  if (preference) { document.documentElement.dataset.theme = preference[1]; }
+})();
+</script>

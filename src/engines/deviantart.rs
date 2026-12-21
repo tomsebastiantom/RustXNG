@@ -19,7 +19,7 @@ use crate::settings::EngineConfig;
 const DEFAULTS: EngineDefaults = EngineDefaults {
     categories: &["images"],
     shortcut: "da",
-    paging: true,
+    paging: false,
     time_range_support: false,
     safesearch: false,
     language_support: false,
@@ -147,10 +147,6 @@ fn next_cursor(html: &scraper::Html, base: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
 }
 
 #[cfg(test)]

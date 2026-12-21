@@ -15,7 +15,7 @@ use crate::settings::EngineConfig;
 const DEFAULTS: EngineDefaults = EngineDefaults {
     categories: &["images"],
     shortcut: "pin",
-    paging: true,
+    paging: false,
     time_range_support: false,
     safesearch: false,
     language_support: false,

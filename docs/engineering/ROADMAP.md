@@ -10,10 +10,9 @@ LLMや特定の外部検索サービスを必須とせず、低リソース環�
 
 ## 2. 基準点と進捗管理
 
-基準日は 2026-11-25。監査の起点は `main` の `2f70206`。
-公開済みの `v0.32.0` からこのコミットまでに、24 コミットで 121 ファイルが変わった（+28,287 行、−786 行）。
-この差分の監査、テスト、Clippy、依存関係監査、6 種の fuzz ハーネスの実行、`v0.40.0` のリリース情報の照合を行った。
-基準コミットで判明した問題と検証結果は [CURRENT_STATE.md](CURRENT_STATE.md) に記載する。
+基準日は 2026-12-19。監査の起点は `main` の `f6503c2`。
+このツリーは v1.0.0 リリース候補で、v0.40 系から v0.70 系までの基盤に加え、統一オフライン benchmark、security / reliability hardening、deploy kit、公開契約 freeze が入っている。
+基準コミットで確認した構成、検証済み範囲、CI / 外部環境だけの項目は [CURRENT_STATE.md](CURRENT_STATE.md) に記載する。
 
 - `[x]` は実装済み、または確認を実施した項目。検証で判明した問題も記録する。
 - `[ ]` は完了条件が残っている項目。v0.50.0 以降の注記は、各項目の出発点となる既存実装を示す。
@@ -28,11 +27,11 @@ LLMや特定の外部検索サービスを必須とせず、低リソース環�
 | `v0.50.0` | Search Intelligence | 独自ルーティング・ランキング・検索意図理解 | リリース済み |
 | `v0.60.0` | Independent Search | クローラー・ネイティブ索引・ハイブリッド検索 | リリース済み |
 | `v0.70.0` | Agent Infrastructure | AI向けAPI・MCP・根拠管理 | リリース済み |
-| `v0.80.0` | Performance & Quality | 性能・検索品質の実証 | 計画 |
-| `v0.90.0` | Production Ready | セキュリティ・耐障害性・運用・配布 | 計画 |
-| `v0.95.0` | Stability | 仕様確定・互換性保証・機能凍結 | 計画 |
-| `v1.0.0-rc` | Release Candidate | 最終監査・第三者検証 | 計画 |
-| `v1.0.0` | Stable Release | 独立した検索インフラとして正式公開 | 計画 |
+| `v0.80.0` | Performance & Quality | 性能・検索品質の実証 | オフライン計測済み・比較残 |
+| `v0.90.0` | Production Ready | セキュリティ・耐障害性・運用・配布 | 硬化・配布基盤済み・運用検証残 |
+| `v0.95.0` | Stability | 仕様確定・互換性保証・機能凍結 | 契約凍結済み |
+| `v1.0.0-rc` | Release Candidate | 最終監査・第三者検証 | 候補検証中 |
+| `v1.0.0` | Stable Release | 独立した検索インフラとして正式公開 | 未リリース |
 
 バージョン番号は日程ではなく到達条件を表す。必要に応じて中間リリースや修正リリースを追加する。
 
@@ -275,40 +274,46 @@ Google規模の独自Webインデックスはv1.0の必須要件にしない。
 
 **目標:** 性能と検索品質を客観的に証明する。
 
+現状（2026-12-19、`f6503c2`）: 統一オフライン benchmark harness を実装し、release binary で `bench/harness/run.py --scenario full --check-floors` を実行した。15 件の floor はすべて合格し、結果は [PERFORMANCE.md](PERFORMANCE.md) に記録した。固定 fixture の再現測定は成立したが、ライブ競合比較、プロファイラ単位の分析、低スペック実機検証は残る。
+
 ### 8.1 パフォーマンス最適化
 
-v0.40.0 には HTTP 接続の再利用、キャッシュ、十分な検索結果が揃った後の早期打ち切りがある。
+v0.40.0 には HTTP 接続の再利用、キャッシュ、十分な検索結果が揃った後の早期打ち切りがある。v1.0.0 候補では、hot path の clone 削減、キャッシュ会計、parser の blocking pool 分離、feature 削減による binary size 削減を加えた。
 
-- [ ] CPUプロファイリング
-- [ ] メモリプロファイリング
-- [ ] 不要なメモリコピー・cloneの削減
-- [ ] 非同期処理の最適化
-- [ ] HTTP接続プールの最適化
-- [ ] キャッシュ戦略の改善
-- [ ] ロック競合の削減
-- [ ] 高並列リクエストへの対応
-- [ ] バイナリサイズの最適化
-- [ ] 低スペック環境での動作検証
+- [ ] CPUプロファイリング — benchmark は CPU `1.204 ms`/request を記録したが、flamegraph や profiler による関数別の帰属は未実施。
+- [ ] メモリプロファイリング — peak RSS（`VmHWM`）`33,236 KB` を記録したが、allocator / mmap / heap の内訳分析は未実施。
+- [x] 不要なメモリコピー・cloneの削減 — 検索結果を in-place で並べ替え、完成した結果を move で返し、cache header / key を `Arc` で共有する。
+- [x] 非同期処理の最適化 — HTML / XML / sitemap の解析を blocking pool に分離し、同時解析数を制限して async worker の占有を防ぐ。
+- [ ] HTTP接続プールの最適化 — 接続再利用はあるが、pool パラメータを isolate して調整した測定はない。
+- [x] キャッシュ戦略の改善 — 実 LRU、byte accounting、header / validator の共有、Valkey の 250 ms budget と circuit breakerを実装した。
+- [ ] ロック競合の削減 — contention profiler による定量評価は未実施。
+- [x] 高並列リクエストへの対応 — offline harness で C=1/4/16 を測定し、C=16 で `2,411 RPS`、error / timeout 0.0% だった。
+- [x] バイナリサイズの最適化 — `default = []` と `db-engines` opt-in 化により、release binary を 41.74 MB から 31.9 MiB（33,434,880 bytes）へ 19.9% 削減した。
+- [ ] 低スペック環境での動作検証 — offline fixture では peak RSS 約 32.5 MiB だが、低スペック実機やコンテナ上限環境での検証は未実施。
 
 ### 8.2 ベンチマーク
 
-`tools/bench_latency.py` は検索全体と検索元ごとの p50・p95 を計測する。`tools/eval_quality.py` は言語別に検索のヒット率などを集計し、`tools/eval_local_index.py` はローカル索引を評価する。固定データで再現できるランキング評価は [RANKING-QUALITY.md](../RANKING-QUALITY.md) を参照。
+`tools/bench_latency.py` は検索全体と検索元ごとの p50・p95 を計測する。`tools/eval_quality.py` は言語別に検索のヒット率などを集計し、`tools/eval_local_index.py` はローカル索引を評価する。固定データで再現できるランキング評価は [RANKING-QUALITY.md](../RANKING-QUALITY.md) を参照。v1.0.0 候補では、これらを補完する統一 offline harness が `bench/harness/` にある。
 
-| 評価項目 | 測定指標 |
-| --- | --- |
-| 応答速度 | p50・p95・p99レイテンシ |
-| 処理能力 | RPS・同時接続数 |
-| メモリ | RSS・ピーク使用量 |
-| CPU | リクエストあたりの消費量 |
-| ランキング品質 | nDCG@10 |
-| 上位結果の精度 | MRR・Precision@10 |
-| 検索網羅性 | Recall@10 |
-| 重複排除 | Precision・Recall |
-| 本文抽出 | 本文保持率・ノイズ率 |
-| AI利用効率 | トークン消費量 |
-| 安定性 | エラー率・タイムアウト率 |
-| 引用品質 | 出典正確性 |
-| 多言語検索 | 日本語・英語・韓国語別の評価 |
+| 評価項目 | 測定指標 | 現状 |
+| --- | --- | --- |
+| 応答速度 | p50・p95・p99レイテンシ | 測定済み |
+| 処理能力 | RPS・同時接続数 | 測定済み（C=1/4/16） |
+| メモリ | RSS・ピーク使用量 | 測定済み |
+| CPU | リクエストあたりの消費量 | 測定済み |
+| ランキング品質 | nDCG@10 | 測定済み |
+| 上位結果の精度 | MRR・Precision@10 | harness が計測。MRR@10 は記録済み |
+| 検索網羅性 | Recall@10 | harness が計測 |
+| 重複排除 | Precision・Recall | 測定済み |
+| 本文抽出 | 本文保持率・ノイズ率 | 測定済み |
+| AI利用効率 | トークン消費量 | harness が計測。今回の公開記録では未集計 |
+| 安定性 | エラー率・タイムアウト率 | 測定済み |
+| 引用品質 | 出典正確性 | 測定済み |
+| 多言語検索 | 日本語・英語・韓国語別の評価 | 測定済み |
+
+- [x] 固定 fixture・loopback・manifest 検証付きの offline benchmark harness を実装した。
+- [x] release binary に対して full scenario を実行し、15 件の floor がすべて合格した。
+- [x] latency、throughput、memory、CPU、ranking、dedup、extraction、citation、conflict detection の結果を [PERFORMANCE.md](PERFORMANCE.md) に記録した。
 
 ### 8.3 競合比較
 
@@ -328,9 +333,11 @@ v0.40.0 には HTTP 接続の再利用、キャッシュ、十分な検索結果
 - [ ] 改善効果がない変更や性能退行を特定する。
 - [ ] 結果の不利な項目も含めて公開する。
 
+競合比較は外部 API の利用条件、課金、ネットワーク条件、対象バージョンに依存する。offline harness の結果を競合との優劣として扱ってはいけない。v1.0.0 の判断では、固定 fixture による退行防止と、外部依存の比較を分けて扱う。
+
 すべての競合を全項目で上回る必要はない。比較できないものを単純な優劣として扱わない。
 
-**完了条件:** 主要な性能・検索品質・リソース消費を再現可能に測定し、RustXNG固有の価値を客観的な結果で説明できること。合否の数値基準はベースライン取得後に決め、最終測定前に固定する。
+**完了条件:** 主要な性能・検索品質・リソース消費を再現可能に測定し、RustXNG固有の価値を客観的な結果で説明できること。合否の数値基準はベースライン取得後に決め、最終測定前に固定する。固定 fixture の測定基盤と v1.0.0 候補の値は成立した。競合比較と profiler による残作業は、release gate の判断材料として未完了のまま残す。
 
 ---
 
@@ -338,68 +345,70 @@ v0.40.0 には HTTP 接続の再利用、キャッシュ、十分な検索結果
 
 **目標:** 本番環境で信頼して使用できる状態にする。
 
+現状（2026-12-19、`f6503c2`）: セキュリティ / reliability hardening、deploy kit、SBOM / provenance を実装した。`tests/chaos_v1.rs`、`tests/security_v1.rs`、`tests/parsers_hardening_v1.rs`、`tests/index_integrity_v1.rs` が回帰を固定する。長時間稼働、実 DNS / 実ディスク障害、本番相当環境への導入・復旧、GitHub 非依存運用は外部検証として残る。
+
 ### 9.1 セキュリティ
 
 v0.40.0 の `network.rs` と `fetch/direct.rs` には SSRF 対策と公開アドレスに絞る `PublicResolver` がある。`mcp_http.rs` はホスト制限と設定に応じた Bearer 認証を、`limiter.rs` は API のレート制限を扱う。既存の経路は [SSRF-MATRIX.md](SSRF-MATRIX.md) を参照。
 
-- [ ] SSRF全経路の再監査
-- [ ] DNS Rebinding対策の検証
-- [ ] リダイレクト処理の監査
-- [ ] DoS耐性
-- [ ] メモリ枯渇対策
-- [ ] 入力パーサーのFuzzing
-- [ ] 認証・アクセス制御
-- [ ] APIレート制限
-- [ ] 機密情報のログ出力防止
-- [ ] プロンプトインジェクション対策（取得コンテンツを信頼できないデータとして扱う）
-- [ ] SBOM生成
-- [ ] リリース成果物の署名
-- [ ] サプライチェーンセキュリティ
+- [x] SSRF全経路の再監査 — URL literal、DNS 解決後アドレス、redirect 各ホップ、proxy fail-closed、更新 downloader を [SSRF-MATRIX.md](SSRF-MATRIX.md) で追跡した。実ネットワーク上の攻撃再現は残る。
+- [x] DNS Rebinding対策の検証 — `PublicResolver` は再解決せず検証済みアドレスへ接続し、MCP HTTP は Host validation を行う。実 DNS サーバーによる rebinding 再現は RISKS の残項目。
+- [x] リダイレクト処理の監査 — engine、page fetch、crawler、update downloader の各経路でホップごとの検証を固定した。
+- [x] DoS耐性 — slow header timeout（15 秒）、接続数上限、research / crawl / map / extract の budget、crawler page budget、queue bound を実装した。
+- [x] メモリ枯渇対策 — HTML nesting guard、XML depth 128、Markdown nesting cap、structured record cap、cache byte accounting、embedding / vector input cap を実装した。
+- [x] 入力パーサーのFuzzing — 7 種の harness（`xml_tree` を含む）を維持する。
+- [x] 認証・アクセス制御 — MCP HTTP は opt-in、Host / Origin validation、設定時 Bearer 認証、64 session cap を持つ。
+- [x] APIレート制限 — `X-Forwarded-For` の複数ヘッダー処理と hard limiter cap を実装した。
+- [x] 機密情報のログ出力防止 — `--check-config` の parse error が secret を漏らさないことを `tests/security_v1.rs` で固定した。今後も新規ログ経路ごとに同じ基準を適用する。
+- [x] プロンプトインジェクション対策（取得コンテンツを信頼できないデータとして扱う） — research 出力に `content_trust` を付け、MCP instructions と出力契約で untrusted data であることを明示した。
+- [x] SBOM生成 — release は CycloneDX `SBOM.cdx.json`、container image は registry attestation で SBOM を生成する。
+- [ ] リリース成果物の署名 — build-provenance attestation はあるが、成果物そのものの独立署名運用は未確立。
+- [x] サプライチェーンセキュリティ — `cargo deny --locked check`（advisories / bans / licenses / sources）、`cargo audit`、checksum、SBOM、provenance attestation を導入した。
 
 ### 9.2 信頼性
 
-`main.rs` は Unix の SIGTERM を受けて新規受付を止め、`shutdown_grace` の範囲で実行中のリクエストの終了を待つ。
+`main.rs` は Unix の SIGTERM を受けて新規受付を止め、`shutdown_grace` の範囲で実行中のリクエストの終了を待つ。v1.0.0 候補では research / MCP stream の終了と SIGHUP による local index reload を追加した。
 
-- [ ] 長時間連続稼働試験
-- [ ] 高負荷耐久試験
-- [ ] 障害注入テスト
-- [ ] ネットワーク切断試験
-- [ ] DNS障害試験
-- [ ] 外部検索エンジン停止試験
-- [ ] ディスク容量不足試験
-- [ ] インデックス破損からの復旧
-- [ ] Graceful Shutdown検証
-- [ ] 設定変更時の安全性
+- [ ] 長時間連続稼働試験 — 未実施。staging での soak test が必要。
+- [ ] 高負荷耐久試験 — offline harness の C=16 は短時間測定であり、長時間耐久ではない。
+- [x] 障害注入テスト — `tests/chaos_v1.rs` が hostile document、hung cache、corrupt index、slow client、signal、bad flag を注入する。
+- [x] ネットワーク切断試験 — loopback blackhole / dead dependency を使う fault injection では検証した。物理ネットワーク切断は未実施。
+- [ ] DNS障害試験 — resolver の安全側設計と単体検証はあるが、DNS 障害そのものの注入試験は未実施。
+- [x] 外部検索エンジン停止試験 — fake engine、blackhole、circuit breaker、suspension の回帰テストがある。
+- [ ] ディスク容量不足試験 — index storage bound と backup はあるが、実ディスク full 時の試験は未実施。
+- [x] インデックス破損からの復旧 — corrupt index の readiness degraded、verify、backup / restore、partial state rejection を検証した。
+- [x] Graceful Shutdown検証 — SIGTERM が research / MCP stream を終了し、接続 drain と終了期限をテストした。
+- [x] 設定変更時の安全性 — schema version 検証、`--check-config`、無効な timeout / flag 拒否、SIGHUP local index reload を実装した。設定全体の動的 reload は対象外。
 
 ### 9.3 デプロイ
 
-リリースワークフローには Linux・Windows・macOS のバイナリ、コンテナイメージ、成果物とチェックサムを検証する手順がある。
+リリースワークフローには Linux・Windows・macOS のバイナリ、コンテナイメージ、成果物とチェックサムを検証する手順がある。`deploy/` には Docker Compose、systemd、Kubernetes、nginx、Caddy の構成例がある。OS / container の検証は CI / release workflow であり、今回のローカル記録では再実行していない。
 
-- [ ] Linux x86_64
-- [ ] Linux ARM64
-- [ ] Windows
-- [ ] macOS
-- [ ] Docker・Podman
-- [ ] Docker Compose
-- [ ] systemd
-- [ ] Kubernetes向け構成例
-- [ ] リバースプロキシ構成例
-- [ ] 自動ビルド・配布
+- [x] Linux x86_64 — CI matrix と release artifact。offline benchmark も Linux x86_64 で実行した。
+- [x] Linux ARM64 — CI job と release artifact（外部 CI の検証）。
+- [x] Windows — CI matrix と release artifact（外部 CI の検証）。
+- [x] macOS — CI matrix と release artifact（外部 CI の検証）。
+- [x] Docker・Podman — Docker / OCI image は CI と release workflowで検証される。Podman 互換環境での最新再検証は残る。
+- [x] Docker Compose — hardened な `deploy/docker-compose.yml` がある。実ホストへの展開検証は残る。
+- [x] systemd — hardened な `deploy/systemd/rustxng.service` がある。実機 boot / restart 検証は残る。
+- [x] Kubernetes向け構成例 — Deployment、Service、PDB、NetworkPolicy がある。実クラスター検証は残る。
+- [x] リバースプロキシ構成例 — nginx と Caddy の例がある。公開 TLS 終端での検証は残る。
+- [x] 自動ビルド・配布 — release、container、release-please workflow が成果物、checksum、SBOM、attestation を扱う。
 
-各環境で実際に検証できた範囲をサポートマトリクスに明記する。
+各環境で実際に検証できた範囲をサポートマトリクスに明記する。CI / release workflow の成功と、maintainer 実機検証は区別する。
 
 ### 9.4 開発・配布・復旧基盤
 
-- [ ] GitHubに依存しない開発体制
-- [ ] GitLab・Forgejoとのミラーの健全性確認
-- [ ] Git軽量同期（5分）、メタデータ差分同期（30分）、完全バックアップ（12時間）の運用検証
-- [ ] バックアップからの実復元試験
-- [ ] 独立したCI/CD
-- [ ] 独立したリリース配布経路
+- [ ] GitHubに依存しない開発体制 — repository-local release tooling はあるが、独立運用の実証は残る。
+- [ ] GitLab・Forgejoとのミラーの健全性確認 — 外部インフラ依存。
+- [ ] Git軽量同期（5分）、メタデータ差分同期（30分）、完全バックアップ（12時間）の運用検証 — 外部インフラ依存。
+- [ ] バックアップからの実復元試験 — index backup / restore は検証済みだが、repository / release 配布基盤の復元は未実施。
+- [ ] 独立したCI/CD — 未構築。
+- [ ] 独立したリリース配布経路 — 未構築。
 
-`rustxng-infra` の GitLab ミラーと restic のバックアップ・復元を使い、GitHub が停止した場合の開発・復旧手順を検証する。v0.40.0 ではローカルのリリースツールも利用できる。
+`rustxng-infra` の GitLab ミラーと restic のバックアップ・復元を使い、GitHub が停止した場合の開発・復旧手順を検証する。v0.40.0 ではローカルのリリースツールも利用できる。v1.0.0 候補では [OPERATIONS.md](../OPERATIONS.md) に GitHub 非依存の build / verify 手順を記載したが、実運用証明は外部作業として残る。
 
-**完了条件:** 本番相当の環境で稼働・障害発生・復旧・アップグレード・配布を検証し、未対処の重大な既知の脆弱性がないこと。第三者が文書に従って導入できること。
+**完了条件:** 本番相当の環境で稼働・障害発生・復旧・アップグレード・配布を検証し、未対処の重大な既知の脆弱性がないこと。第三者が文書に従って導入できること。コード側の hardening と配布物は揃ったが、本番相当環境と第三者導入は未完了。
 
 ---
 
@@ -407,25 +416,25 @@ v0.40.0 の `network.rs` と `fetch/direct.rs` には SSRF 対策と公開アド
 
 **目標:** v1.0で保証する仕様を確定し、機能を凍結する。
 
-v0.40.0 には [OpenAPI 定義](../openapi.yaml)、[MCP の出力仕様](../AGENT-OUTPUT.md)、[索引の運用手順](../LOCAL-INDEX.md)、[CONTRIBUTING.md](../../CONTRIBUTING.md)、[SECURITY.md](../../SECURITY.md) がある。これらを起点に互換性の保証範囲を決める。
+v1.0.0 候補では公開契約を [STABILITY.md](../STABILITY.md) に固定した。HTTP API は [openapi.yaml](../openapi.yaml)、MCP は 4 tool と output contract、CLI は [CLI.md](../CLI.md)、settings は `settings_schema_version = 1`、local index は schema v4、SDK は Python / TypeScript / Rust を対象にする。
 
-- [ ] API仕様の凍結
-- [ ] MCPツール仕様の凍結
-- [ ] 設定ファイル仕様の凍結
-- [ ] CLI仕様の凍結
-- [ ] インデックス互換性ポリシー
-- [ ] SemVer運用方針
-- [ ] 非推奨機能の扱い
-- [ ] 旧バージョンからの移行手段
-- [ ] 開発者向けドキュメント
-- [ ] 運用者向けドキュメント
-- [ ] アーキテクチャ文書
-- [ ] `CONTRIBUTING.md`
-- [ ] `SECURITY.md`
-- [ ] サポートポリシー
-- [ ] ライセンス・依存関係ライセンス監査
+- [x] API仕様の凍結 — [openapi.yaml](../openapi.yaml) と `tools/test_openapi.py`。
+- [x] MCPツール仕様の凍結 — `search`、`read_page`、`scrape_page`、`research` と `tools/test_mcp_interop.py`。
+- [x] 設定ファイル仕様の凍結 — `settings_schema_version = 1` と `--check-config`。
+- [x] CLI仕様の凍結 — [CLI.md](../CLI.md)。
+- [x] インデックス互換性ポリシー — schema v4、v3 からの migration、v3 未満は再 crawl。
+- [x] SemVer運用方針 — [STABILITY.md](../STABILITY.md)。
+- [x] 非推奨機能の扱い — [STABILITY.md](../STABILITY.md) と [MIGRATION.md](../MIGRATION.md)。
+- [x] 旧バージョンからの移行手段 — [MIGRATION.md](../MIGRATION.md)。
+- [x] 開発者向けドキュメント — [ARCHITECTURE.md](../ARCHITECTURE.md)、[CLI.md](../CLI.md)、`CONTRIBUTING.md`。
+- [x] 運用者向けドキュメント — [OPERATIONS.md](../OPERATIONS.md)、`deploy/README.md`。
+- [x] アーキテクチャ文書 — [ARCHITECTURE.md](../ARCHITECTURE.md)。
+- [x] `CONTRIBUTING.md`
+- [x] `SECURITY.md`
+- [x] サポートポリシー — [SUPPORT.md](../SUPPORT.md)。
+- [x] ライセンス・依存関係ライセンス監査 — `cargo deny --locked check` の licenses が ok。
 
-**完了条件:** 公開仕様と互換性の保証範囲が文書化され、移行手順と互換性テストが成立していること。この段階以降は大規模な新機能追加を原則禁止する。
+**完了条件:** 公開仕様と互換性の保証範囲が文書化され、移行手順と互換性テストが成立していること。この段階以降は大規模な新機能追加を原則禁止する。文書と guard は揃った。凍結の実効性は v1.0.0-rc 以降の変更管理で確認する。
 
 ---
 
@@ -433,21 +442,23 @@ v0.40.0 には [OpenAPI 定義](../openapi.yaml)、[MCP の出力仕様](../AGEN
 
 **目標:** 最終検証と正式リリースの可否判定を行う。
 
-- [ ] 全テストの再実行
-- [ ] 複数の独立したAIによるコード監査
-- [ ] 人間による重要箇所のレビュー
-- [ ] 実機・VMでのマルチプラットフォーム検証
-- [ ] セキュリティ最終監査
-- [ ] パフォーマンス退行検証
-- [ ] 検索品質退行検証
-- [ ] 第三者による導入・実運用
-- [ ] インストール・アップグレード・復元試験
-- [ ] リリース成果物の再現性検証
-- [ ] 既知の問題の公開
+現状（2026-12-19、`f6503c2`）: offline release benchmark は合格し、security / reliability の回帰テストと contract freeze は入っている。ここから先は release tag での全検証、独立レビュー、人間レビュー、第三者導入、外部配布物の再現確認が release gate になる。
+
+- [ ] 全テストの再実行 — v1 hardening suite と benchmark は検証済みだが、`v1.0.0-rc` タグに対する全 target / 全 workflow の再実行は残る。
+- [ ] 複数の独立したAIによるコード監査 — 未完了。監査結果は人間レビューの代替にしない。
+- [ ] 人間による重要箇所のレビュー — 未完了。
+- [ ] 実機・VMでのマルチプラットフォーム検証 — CI / release matrix はあるが、RC としての実機・VM 確認は外部検証。
+- [ ] セキュリティ最終監査 — 依存監査と hardening 検証は済んだが、RC に対する最終監査は未実施。
+- [x] パフォーマンス退行検証 — offline full scenario で 15 件の floor が合格。値は [PERFORMANCE.md](PERFORMANCE.md)。クロスマシン比較ではない。
+- [x] 検索品質退行検証 — offline fixture で nDCG@10、MRR@10、dedup、extraction、citation、conflict detection を測定した。ライブ品質ではない。
+- [ ] 第三者による導入・実運用 — 未完了。
+- [ ] インストール・アップグレード・復元試験 — index backup / restore はあるが、配布物の install / upgrade / disaster recovery 通し確認は未完了。
+- [ ] リリース成果物の再現性検証 — workflow はあるが、`v1.0.0` タグの成果物で確認する必要がある。
+- [x] 既知の問題の公開 — [RISKS.md](RISKS.md) に残存リスクと解消済み項目を記録した。
 
 RC1、RC2、RC3と必要に応じて繰り返す。重大な問題が見つかった場合はリリースを延期し、修正後に該当する検証を再実行する。
 
-**完了条件:** v1.0のリリース必須条件をすべて満たし、検証結果と残存リスクに基づく明示的なリリース判定が行われていること。
+**完了条件:** v1.0のリリース必須条件をすべて満たし、検証結果と残存リスクに基づく明示的なリリース判定が行われていること。現時点では RC の技術候補は成立しているが、外部 / 人間依存の release gate は未完了。
 
 ---
 
@@ -472,18 +483,20 @@ RustXNG 1.0 — Open Search Infrastructure for AI Agents
 
 ### 12.2 リリース必須条件
 
-- [ ] 重大な既知のバグがない。
-- [ ] 未対処の重大な既知の脆弱性がない。
-- [ ] 独自検索技術が実用水準に達している。
-- [ ] LLMなしでも検索できる。
-- [ ] 外部検索エンジンなしでもローカル検索できる。
-- [ ] 公開API・MCP・CLI・設定仕様が安定している。
-- [ ] 検索品質を実測で証明している。
-- [ ] 性能を実測で証明している。
-- [ ] 本番運用・障害復旧を検証している。
-- [ ] 第三者による導入・利用・検証がある。
-- [ ] GitHubが停止しても開発・配布・復旧が可能である。
-- [ ] 継続的なOSS保守体制がある。
+- [x] 重大な既知のバグがない — [RISKS.md](RISKS.md) に未解決の P0 / P1 はない。未知の不具合がないことの証明ではない。
+- [x] 未対処の重大な既知の脆弱性がない — `cargo audit` は脆弱性 0 件、`cargo deny --locked check` は合格。`chrono` unmaintained warning は期限付きで追跡する。
+- [ ] 独自検索技術が実用水準に達している — offline fixture では高い品質だが、実用判定はライブ検証と人間の release decision に依存する。
+- [x] LLMなしでも検索できる — 検索、抽出、根拠管理、research、MCP は LLM 設定なしで動く。
+- [x] 外部検索エンジンなしでもローカル検索できる — `clean` profile は外部エンジン 0 でローカル索引だけを使う。
+- [x] 公開API・MCP・CLI・設定仕様が安定している — [STABILITY.md](../STABILITY.md) で freeze 済み。
+- [x] 検索品質を実測で証明している — offline harness で `nDCG@10 0.9173`、`MRR@10 1.0`、dedup / extraction / citation を測定。ライブ品質は別評価。
+- [x] 性能を実測で証明している — offline harness で latency、RPS、RSS、CPU を測定し floor を通過した。
+- [ ] 本番運用・障害復旧を検証している — deploy kit と runbook はあるが、本番相当環境での install / upgrade / restore / soak は未完了。
+- [ ] 第三者による導入・利用・検証がある — 未完了。
+- [ ] GitHubが停止しても開発・配布・復旧が可能である — repository-local tooling はあるが、独立 infrastructure の運用検証は未完了。
+- [ ] 継続的なOSS保守体制がある — governance / maintainer 運用の人間的確約が必要。
+
+現時点では、コードと文書の release candidate 条件は揃ったが、外部検証と明示的な人間判定が残るため v1.0.0 stable は未リリースとする。
 
 ---
 
@@ -520,10 +533,10 @@ RustXNG 1.0 — Open Search Infrastructure for AI Agents
 
 ## 14. 直近の実行順序
 
-1. 監査修正を統合したコミットでテストと依存関係監査を再実行し、リリースのバージョン検証を行う。
-2. GitHub Actions でリリース成果物を確認し、GitHub に依存しない CI・配布経路を検証する。
-3. v0.40.0 の完了条件を満たした時点で公開する。
-4. v0.50.0 以降は各マイルストーンの到達条件を順次満たす。
+1. `v1.0.0-rc` のタグ候補でバージョン文字列をそろえ、全テスト、CI matrix、release artifact、SBOM、checksum、provenance を再確認する。
+2. 独立した AI 監査と人間レビューを行い、マルチプラットフォーム、install / upgrade / restore、deploy kit の外部検証を完了する。
+3. [RISKS.md](RISKS.md) の残項目を修正するか、影響と理由を明示して release decision に記録する。
+4. v1.0.0 stable を公開した後、ライブ競合比較、長時間稼働、GitHub 非依存運用を継続検証する。
 
 ---
 

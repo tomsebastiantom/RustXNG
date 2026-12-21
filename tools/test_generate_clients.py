@@ -392,7 +392,9 @@ class TypeScriptClientTests(unittest.TestCase):
         # call without it compile and fail only at runtime.
         self.assertIn("params: GetMapParams", TYPESCRIPT_CLIENT)
         self.assertNotIn("params: GetMapParams = {}", TYPESCRIPT_CLIENT)
-        self.assertIn("params: GetSearchParams = {}", TYPESCRIPT_CLIENT)
+        self.assertIn("params: GetSearchParams", TYPESCRIPT_CLIENT)
+        self.assertNotIn("params: GetSearchParams = {}", TYPESCRIPT_CLIENT)
+        self.assertIn("params: GetAutocompleterParams = {}", TYPESCRIPT_CLIENT)
 
     def test_http_contract_is_respected(self) -> None:
         self.assertIn('format: params.format ?? "json"', TYPESCRIPT_CLIENT)

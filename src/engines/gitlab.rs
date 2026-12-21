@@ -62,7 +62,17 @@ impl Engine for GitLab {
     }
 
     fn build_request(&self, query: &Query, pageno: u32) -> Result<EngineRequest, EngineError> {
-        let pairs = vec![("search", query.query_text()), ("page", pageno.to_string())];
+        let mut pairs = vec![("search", query.query_text()), ("page", pageno.to_string())];
+        if let Some(order_by) = self.meta.opt_str("order_by") {
+            pairs.push(("order_by", order_by.to_string()));
+        } else {
+            pairs.push(("order_by", "star_count".to_string()));
+        }
+        if let Some(sort) = self.meta.opt_str("sort") {
+            pairs.push(("sort", sort.to_string()));
+        } else {
+            pairs.push(("sort", "desc".to_string()));
+        }
         Ok(EngineRequest::get(format!(
             "{}/{}?{}",
             self.base_url(),
@@ -124,10 +134,6 @@ fn string_array(value: &serde_json::Value, path: &str) -> String {
                 .join(", ")
         })
         .unwrap_or_default()
-}
-
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
 }
 
 #[cfg(test)]
@@ -194,7 +200,7 @@ mod tests {
         let request = engine().build_request(&query, 2).unwrap();
         assert_eq!(
             request.url,
-            "https://gitlab.example.com/api/v4/projects?search=demo&page=2"
+            "https://gitlab.example.com/api/v4/projects?search=demo&page=2&order_by=star_count&sort=desc"
         );
         assert_eq!(
             request.headers.get("accept").unwrap().to_str().unwrap(),

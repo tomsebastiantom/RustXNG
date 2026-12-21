@@ -1,0 +1,12 @@
+fn required_matches(count i64) i64 {
+    if count <= 2 {
+        count
+    } else {
+        (count / 5) * 3 + ((count % 5) * 3 + 4) / 5
+    }
+}
+
+fn main() i64 {
+    let count = arg(0);
+    if count < 0 { -1 } else { required_matches(count) }
+}

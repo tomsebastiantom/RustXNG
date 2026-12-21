@@ -7,6 +7,10 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use rustxng::crawler::adaptive::AdaptivePolicy;
 use rustxng::crawler::metadata::UrlMetaStore;
@@ -495,7 +499,12 @@ fn embed_writes_vectors_bin_and_requires_an_endpoint() {
     assert_eq!(report["ok"], true, "{report}");
     assert_eq!(report["documents"], 2);
     assert_eq!(report["dimension"], 3);
-    assert!(index.join("vectors.bin").is_file());
+    let vector_bytes = fs::read(index.join("vectors.bin")).unwrap();
+    assert_eq!(
+        u32::from_le_bytes(vector_bytes[4..8].try_into().unwrap()),
+        2,
+        "fresh embeddings use the fingerprinted vector format"
+    );
 
     drop(TcpStream::connect(("127.0.0.1", port)).unwrap());
     server.join().unwrap();
@@ -503,6 +512,58 @@ fn embed_writes_vectors_bin_and_requires_an_endpoint() {
     // The index with its vectors still verifies cleanly.
     let report = json(&ok(&["verify", "--index", &index.to_string_lossy()]));
     assert_eq!(report["ok"], true, "{report}");
+}
+
+#[test]
+fn embed_streams_sorted_batches_and_writes_fingerprinted_vectors() {
+    let dir = TempDir::new().unwrap();
+    let index = dir.path().join("index");
+    for (suffix, title) in [("c", "Cee"), ("b", "Bee"), ("a", "Aye")] {
+        upsert(
+            &index,
+            &format!("https://example.com/{suffix}"),
+            title,
+            &format!("body {suffix}"),
+            "en",
+        );
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let (port, server) = spawn_embeddings_server(move |payload| {
+        let call = counted.fetch_add(1, Ordering::SeqCst);
+        let expected = ["Aye\nbody a", "Bee\nbody b", "Cee\nbody c"][call];
+        assert_eq!(payload["input"], serde_json::json!([expected]));
+        let response = serde_json::json!({
+            "data": [{ "index": 0, "embedding": [1.0, 0.0] }],
+        });
+        (200, String::new(), response.to_string())
+    });
+    let endpoint = format!("http://127.0.0.1:{port}/v1/embeddings");
+    let report = json(&ok(&[
+        "embed",
+        "--index",
+        index.to_str().unwrap(),
+        "--embedding-url",
+        &endpoint,
+        "--embedding-model",
+        "test-model",
+        "--batch-size",
+        "1",
+        "--allow-private-embedding-url",
+    ]));
+    assert_eq!(
+        (report["documents"].as_u64(), report["dimension"].as_u64()),
+        (Some(3), Some(2))
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    drop(TcpStream::connect(("127.0.0.1", port)).unwrap());
+    server.join().unwrap();
+
+    let vector_bytes = fs::read(index.join("vectors.bin")).unwrap();
+    assert_eq!(
+        u32::from_le_bytes(vector_bytes[4..8].try_into().unwrap()),
+        2
+    );
 }
 
 #[test]

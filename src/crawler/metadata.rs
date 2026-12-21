@@ -110,6 +110,10 @@ impl UrlMetaStore {
         changefreq_hint: Option<ChangeFreq>,
         policy: &AdaptivePolicy,
     ) -> ChangeOutcome {
+        // Header validators are opportunistic hints; oversized ones must not
+        // make an otherwise valid checkpoint impossible to serialize.
+        let etag = bounded_validator(etag);
+        let last_modified = bounded_validator(last_modified);
         let Some(meta) = self.entries.get_mut(url) else {
             if not_modified {
                 return ChangeOutcome::Unchanged304;
@@ -178,6 +182,11 @@ impl UrlMetaStore {
                 / meta.estimated_interval_secs.max(1) as f64
         })
     }
+}
+
+/// Drops a validator that cannot fit the bounded metadata format.
+pub fn bounded_validator(value: Option<String>) -> Option<String> {
+    value.filter(|value| value.len() <= MAX_STRING_BYTES)
 }
 
 fn limited_optional_string<'de, D: serde::Deserializer<'de>>(

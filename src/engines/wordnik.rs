@@ -51,10 +51,6 @@ fn word_url(meta: &EngineMeta, word: &str) -> String {
     format!("{}/words/{}", base_url(meta), encode(word.trim()))
 }
 
-fn is_http(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 impl Engine for Wordnik {
     fn meta(&self) -> &EngineMeta {
         &self.meta
@@ -81,7 +77,7 @@ impl Engine for Wordnik {
             return Ok(Vec::new());
         }
         let url = word_url(&self.meta, &title);
-        if !is_http(&url) {
+        if !is_http_url(&url) {
             return Ok(Vec::new());
         }
         let mut definitions: Vec<String> = Vec::new();

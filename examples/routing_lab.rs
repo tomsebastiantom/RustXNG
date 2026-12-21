@@ -186,9 +186,9 @@ impl Kind {
                 categories::PACKAGES,
                 categories::CODE,
             ],
-            Self::Docs => &[categories::GENERAL, categories::IT, categories::BLOGS],
+            Self::Docs => &[categories::GENERAL, categories::IT, "blogs"],
             Self::News => &[categories::NEWS],
-            Self::Science => &[categories::SCIENCE, categories::SCIENTIFIC_PUBLICATIONS],
+            Self::Science => &[categories::SCIENCE, "scientific publications"],
             Self::Qa => &[categories::QA],
         }
     }
@@ -330,7 +330,7 @@ fn providers() -> Vec<Provider> {
         (
             "sci-a",
             &[Cap::Science],
-            &[categories::SCIENCE, categories::SCIENTIFIC_PUBLICATIONS],
+            &[categories::SCIENCE, "scientific publications"],
             1.2,
         ),
         (
@@ -343,7 +343,7 @@ fn providers() -> Vec<Provider> {
         (
             "blog-a",
             &[Cap::Web, Cap::Docs],
-            &[categories::GENERAL, categories::BLOGS],
+            &[categories::GENERAL, "blogs"],
             0.9,
         ),
         ("generic-d", &[Cap::Web], &[categories::GENERAL], 0.8),

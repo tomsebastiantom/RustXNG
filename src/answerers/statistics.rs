@@ -5,8 +5,6 @@
 //! 'str::parse' (a comma is accepted as the decimal separator) and formats the
 //! numbers itself, so grouping separators of a locale ("1.000,5") are not
 //! understood - a documented simplification.
-//!
-//! The Lead declares 'pub mod answerers;' in 'src/lib.rs'.
 
 use super::{AnswerContext, Answerer};
 

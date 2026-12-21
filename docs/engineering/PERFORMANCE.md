@@ -212,3 +212,57 @@ gold に Wikipedia・論文・公式サイトを含む 100 問のうち到達不
 ## feature 構成の比較
 
 詳細は [LIGHTWEIGHT.md](../LIGHTWEIGHT.md)。既定 349 クレート / 35.8 MB、最小 286 / 27.3 MB、起動と RSS の差は誤差。
+
+## v1.0.0 リリース候補のオフライン計測（2026-12-19）
+
+対象は `f6503c2` の release バイナリ。`default = []` で、データベース検索元は `--features db-engines` の opt-in。測定は `bench/harness` の固定 fixture と loopback replay server を使い、外部ネットワークにはアクセスしない。時間・RPS・リソース値は測定ホスト依存で、品質指標は fixture 上で決定的である。
+
+```bash
+python3 bench/harness/run.py --scenario full --binary target/release/rustxng --check-floors
+```
+
+15 件の floor はすべて合格した。
+
+### レイテンシ
+
+| 対象 | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: |
+| 全体 | 0.57 ms | 1.25 ms | 1.47 ms |
+| 英語 | 0.40 ms | 0.96 ms | 0.96 ms |
+| 日本語 | 1.00 ms | 1.47 ms | 1.47 ms |
+| 韓国語 | 0.55 ms | 0.58 ms | 0.58 ms |
+
+### スループットと安定性
+
+| 同時実行数 | RPS | p95 | error rate | timeout rate |
+| --- | ---: | ---: | ---: | ---: |
+| C=1 | 1,347 | 1.18 ms | 0.0% | 0.0% |
+| C=4 | 2,023 | 3.31 ms | 0.0% | 0.0% |
+| C=16 | 2,411 | 6.76 ms | 0.0% | 0.0% |
+
+### リソースとバイナリサイズ
+
+| 指標 | 実測 |
+| --- | ---: |
+| peak RSS（`VmHWM`） | 33,236 KB（約 32.5 MiB） |
+| CPU / request | 1.204 ms |
+| release バイナリ `rustxng` | 33,434,880 bytes（31.9 MiB、10進表記では 33.4 MB） |
+
+`db-engines` を既定で有効にしていた構成の 41.74 MB から、約 8.3 MB（19.9%）小さい。旧値は 10 進 MB の報告値なので、差分も 10 進 MB で示す。`33,434,880 bytes` の 2 進表記は 31.9 MiB である。
+
+### 品質
+
+| 指標 | 実測 |
+| --- | ---: |
+| nDCG@10（EN/JA/KO fixture） | 0.9173 |
+| MRR@10 | 1.0 |
+| dedup Precision / Recall | 1.0 / 1.0 |
+| extraction retention / noise | 97.4% / 0.0% |
+| citation accuracy / conflict accuracy | 1.0 / 1.0 |
+
+### 解釈と限界
+
+- 固定 fixture と loopback の offline 測定であり、ライブ Web 検索、外部プロバイダー、実際の競合サービスとの比較ではない。
+- C=16 の結果は短時間の release measurement であり、長時間の soak test ではない。
+- peak RSS はこの harness と fixture の値であり、実運用の索引サイズ・同時接続数・キャッシュ設定に比例して増える。
+- バイナリサイズ削減は feature 構成の変更によるもので、実行速度の改善を意味しない。

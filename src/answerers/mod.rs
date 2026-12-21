@@ -9,10 +9,6 @@
 //! and an 'answer_async()' (whose default implementation wraps 'answer()').
 //! 'answer_async()' returns a boxed future, which keeps 'dyn Answerer' object
 //! safe (an 'async fn' in a trait is not dyn compatible).
-//!
-//! The Lead declares 'pub mod answerers;' in 'src/lib.rs' and calls
-//! 'answerers::all()' / 'answerers::ask()' from the search path (the
-//! 'PluginContext' of the plugins carries the same locale and base URL).
 
 pub mod random;
 pub mod statistics;
@@ -120,7 +116,9 @@ pub async fn ask(
     answers
 }
 
-/// Ask the synchronous answerers (statistics, random).
+/// Ask the synchronous answerers (statistics, random); test-only, the search
+/// path always goes through [`ask`].
+#[cfg(test)]
 pub fn ask_sync(
     answerers: &[Box<dyn Answerer>],
     query: &str,
@@ -136,7 +134,9 @@ pub fn ask_sync(
     answers
 }
 
-/// The information of every bundled answerer (about page).
+/// The information of every bundled answerer; test-only, the about page
+/// reads the answerers directly.
+#[cfg(test)]
 pub fn infos() -> Vec<AnswererInfo> {
     all().iter().map(|answerer| answerer.info()).collect()
 }

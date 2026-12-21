@@ -126,11 +126,10 @@ impl Directives {
 /// including chrome and metadata an extractor drops.
 pub fn body_digest(bytes: &[u8]) -> String {
     use sha2::Digest;
-    let hash: String = sha2::Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("sha256:{hash}")
+    format!(
+        "sha256:{}",
+        crate::engine::util::hex_encode(&sha2::Sha256::digest(bytes))
+    )
 }
 
 /// A machine-readable class for the fetch pipeline's error strings — all
@@ -305,14 +304,62 @@ impl SitemapUrl {
     }
 }
 
+/// The entries of one sitemap document.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Sitemap {
+    /// The entries name further sitemaps rather than pages.
+    pub is_index: bool,
+    pub urls: Vec<SitemapUrl>,
+    /// An entry had no usable location, so `urls` does not list them all.
+    pub incomplete: bool,
+}
+
 /// Parses sitemap entries up to `limit`, ignoring nested extension fields.
 pub fn sitemap_locations(xml: &[u8], limit: usize) -> Result<(bool, Vec<SitemapUrl>), String> {
-    use quick_xml::Reader;
+    parse_sitemap(xml, limit).map(|sitemap| (sitemap.is_index, sitemap.urls))
+}
+
+/// The text of a sitemap field, collected across its XML events.
+#[derive(Default)]
+struct SitemapField {
+    text: String,
+    /// Too long, interrupted by an element, or with an unknown entity.
+    unusable: bool,
+}
+
+impl SitemapField {
+    fn push(&mut self, piece: &str) {
+        const MAX_FIELD_BYTES: usize = 8192;
+        if self.text.len() + piece.len() > MAX_FIELD_BYTES {
+            self.unusable = true;
+        } else {
+            self.text.push_str(piece);
+        }
+    }
+
+    fn push_reference(&mut self, reference: &quick_xml::events::BytesRef<'_>) {
+        if let Ok(Some(character)) = reference.resolve_char_ref() {
+            self.push(character.encode_utf8(&mut [0; 4]));
+        } else if let Some(value) = quick_xml::escape::resolve_predefined_entity(reference) {
+            self.push(value);
+        } else {
+            self.unusable = true;
+        }
+    }
+
+    fn value(&self) -> Option<&str> {
+        (!self.unusable).then(|| self.text.trim())
+    }
+}
+
+/// [`sitemap_locations`], and whether entries without a usable location were
+/// left out.
+pub fn parse_sitemap(xml: &[u8], limit: usize) -> Result<Sitemap, String> {
     use quick_xml::events::Event;
+    use quick_xml::{Reader, XmlVersion};
 
     const MAX_SITEMAP_BYTES: usize = 16 * 1024 * 1024;
     const MAX_SITEMAP_DEPTH: usize = 64;
-    const MAX_FIELD_BYTES: usize = 8192;
 
     if xml.len() > MAX_SITEMAP_BYTES {
         return Err("sitemap exceeds the 16 MiB limit".to_string());
@@ -320,11 +367,11 @@ pub fn sitemap_locations(xml: &[u8], limit: usize) -> Result<(bool, Vec<SitemapU
     let mut reader = Reader::from_reader(xml);
     let mut index = None;
     let mut urls = Vec::new();
+    let mut incomplete = false;
     let mut entry = None::<SitemapUrl>;
-    let mut field_start = None;
+    let mut field = None::<SitemapField>;
     let mut depth = 0usize;
     loop {
-        let start = reader.buffer_position() as usize;
         match reader.read_event().map_err(|error| error.to_string())? {
             Event::Start(element) => {
                 depth += 1;
@@ -334,78 +381,99 @@ pub fn sitemap_locations(xml: &[u8], limit: usize) -> Result<(bool, Vec<SitemapU
                 let name = element.local_name();
                 if index.is_none() {
                     index = Some(sitemap_root(name.as_ref())?);
-                } else if depth == 2
-                    && matches!(
-                        (index, name.as_ref()),
-                        (Some(false), "url") | (Some(true), "sitemap")
-                    )
-                {
+                } else if depth == 2 && is_sitemap_entry(index, name.as_ref()) {
                     entry = Some(SitemapUrl::default());
                 } else if depth == 3
                     && entry.is_some()
                     && matches!(name.as_ref(), "loc" | "lastmod" | "priority" | "changefreq")
                 {
-                    field_start = Some(reader.buffer_position() as usize);
-                } else if depth > 3 {
-                    field_start = None;
+                    field = Some(SitemapField::default());
+                } else if let Some(field) = &mut field {
+                    field.unusable = true;
                 }
             }
             Event::Empty(element) => {
                 if depth == MAX_SITEMAP_DEPTH {
                     return Err("sitemap exceeds the nesting limit".to_string());
                 }
+                let name = element.local_name();
                 if index.is_none() {
-                    index = Some(sitemap_root(element.local_name().as_ref())?);
-                } else if depth >= 3 {
-                    field_start = None;
+                    index = Some(sitemap_root(name.as_ref())?);
+                } else if depth == 1 && is_sitemap_entry(index, name.as_ref()) {
+                    incomplete = true;
+                } else if let Some(field) = &mut field {
+                    field.unusable = true;
+                }
+            }
+            Event::Text(text) => {
+                if let Some(field) = &mut field {
+                    field.push(&text.xml_content(XmlVersion::Explicit1_0));
+                }
+            }
+            Event::CData(text) => {
+                if let Some(field) = &mut field {
+                    field.push(&text.into_inner());
+                }
+            }
+            Event::GeneralRef(reference) => {
+                if let Some(field) = &mut field {
+                    field.push_reference(&reference);
                 }
             }
             Event::End(element) => {
                 if depth == 3
                     && let Some(entry) = entry.as_mut()
-                    && let Some(field_start) = field_start.take()
-                    && start - field_start <= MAX_FIELD_BYTES
+                    && let Some(field) = field.take()
                 {
-                    let text = std::str::from_utf8(&xml[field_start..start])
-                        .map_err(|error| error.to_string())?;
-                    let text =
-                        quick_xml::escape::unescape(text).map_err(|error| error.to_string())?;
-                    let text = text.trim();
+                    let value = field.value();
                     match element.local_name().as_ref() {
-                        "loc" => {
-                            if let Some(url) = normalize_url(text) {
-                                entry.url = url;
-                            }
-                        }
-                        "lastmod" => entry.lastmod = Some(text.to_string()),
+                        "loc" => match value.and_then(normalize_url) {
+                            Some(url) => entry.url = url,
+                            None => incomplete = true,
+                        },
+                        "lastmod" => entry.lastmod = value.map(str::to_string),
                         "priority" => {
-                            entry.priority = text
-                                .parse::<f32>()
-                                .ok()
+                            entry.priority = value
+                                .and_then(|text| text.parse::<f32>().ok())
                                 .filter(|value| value.is_finite())
                                 .map(|value| value.clamp(0.0, 1.0));
                         }
-                        "changefreq" => entry.changefreq = ChangeFreq::parse(text),
+                        "changefreq" => entry.changefreq = value.and_then(ChangeFreq::parse),
                         _ => {}
                     }
                 } else if depth == 2
                     && let Some(entry) = entry.take()
-                    && !entry.url.is_empty()
                 {
-                    if urls.len() >= limit {
+                    if entry.url.is_empty() {
+                        incomplete = true;
+                    } else if urls.len() >= limit {
                         break;
+                    } else {
+                        urls.push(entry);
                     }
-                    urls.push(entry);
                 }
                 depth = depth.saturating_sub(1);
             }
-            Event::Eof => break,
+            Event::Eof if depth == 0 => break,
+            Event::Eof => return Err("the sitemap ends inside an open element".to_string()),
             _ => {}
         }
     }
     index
-        .map(|index| (index, urls))
+        .map(|is_index| Sitemap {
+            is_index,
+            urls,
+            incomplete,
+        })
         .ok_or_else(|| "empty sitemap document".into())
+}
+
+/// Whether `name` is the entry element of a sitemap or of a sitemap index.
+fn is_sitemap_entry(index: Option<bool>, name: &str) -> bool {
+    matches!(
+        (index, name),
+        (Some(false), "url") | (Some(true), "sitemap")
+    )
 }
 
 fn sitemap_root(name: &str) -> Result<bool, String> {
@@ -505,6 +573,9 @@ pub fn page_links(document: &Html, base: &Url) -> Vec<String> {
 /// link-farm page cannot inflate the allocation far past what the caller
 /// keeps.
 pub fn page_links_limited(document: &Html, base: &Url, limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let Ok(selector) = Selector::parse("a[href]") else {
         return Vec::new();
     };
@@ -550,6 +621,9 @@ pub fn crawlable_links(document: &Html, base: &Url) -> Vec<String> {
 
 /// [`crawlable_links`], bounded like [`page_links_limited`].
 pub fn crawlable_links_limited(document: &Html, base: &Url, limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let Ok(selector) = Selector::parse("a[href]") else {
         return Vec::new();
     };
@@ -777,6 +851,68 @@ mod tests {
                 SitemapUrl::new("https://example.org/second", None),
             ]
         );
+    }
+
+    #[test]
+    fn sitemap_fields_join_text_cdata_and_references() {
+        let xml = br#"<urlset>
+            <url><loc><![CDATA[https://example.org/a?x=1&y=2]]></loc>
+                <lastmod><![CDATA[2024-05-01]]></lastmod>
+                <priority>0<![CDATA[.5]]></priority>
+                <changefreq>d<!-- kept -->aily</changefreq></url>
+            <url><loc>
+                https://example.org/<![CDATA[b&]]>c=&#x31;&amp;d
+            </loc></url>
+        </urlset>"#;
+        let sitemap = parse_sitemap(xml, 10).unwrap();
+        assert!(!sitemap.is_index && !sitemap.incomplete);
+        assert_eq!(
+            sitemap.urls,
+            vec![
+                SitemapUrl {
+                    url: "https://example.org/a?x=1&y=2".into(),
+                    lastmod: Some("2024-05-01".into()),
+                    priority: Some(0.5),
+                    changefreq: Some(ChangeFreq::Daily),
+                },
+                SitemapUrl::new("https://example.org/b&c=1&d", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn unusable_sitemap_locations_mark_the_sitemap_incomplete() {
+        let long = format!(
+            "<url><loc>https://example.org/{}</loc></url>",
+            "x".repeat(8192)
+        );
+        for broken in [
+            "<url><loc>not a url</loc></url>",
+            "<url><loc></loc></url>",
+            "<url><loc/></url>",
+            "<url><lastmod>2024-05-01</lastmod></url>",
+            "<url/>",
+            "<url><loc>https://example.org/&unknown;</loc></url>",
+            "<url><loc>https://example.org/<b>x</b></loc></url>",
+            long.as_str(),
+        ] {
+            let xml =
+                format!("<urlset>{broken}<url><loc>https://example.org/kept</loc></url></urlset>");
+            let sitemap = parse_sitemap(xml.as_bytes(), 10).unwrap();
+            assert!(sitemap.incomplete, "{broken:.80}");
+            assert_eq!(
+                sitemap.urls,
+                [SitemapUrl::new("https://example.org/kept", None)],
+                "{broken:.80}"
+            );
+        }
+        // Nested extension locations and damaged hints leave every URL known.
+        let xml = b"<urlset><url><loc>https://example.org/a</loc><lastmod>&x;</lastmod>\
+            <i:image><i:loc>none</i:loc></i:image></url></urlset>";
+        assert!(!parse_sitemap(xml, 10).unwrap().incomplete);
+        let index = b"<sitemapindex><sitemap><loc>/relative.xml</loc></sitemap></sitemapindex>";
+        let sitemap = parse_sitemap(index, 10).unwrap();
+        assert!(sitemap.is_index && sitemap.incomplete);
     }
 
     #[test]

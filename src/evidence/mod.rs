@@ -355,7 +355,7 @@ fn flush_block(
 /// First 16 hex chars (64 bits) of the SHA-256 of the paragraph text.
 fn fingerprint(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let hex = crate::engine::util::hex_encode(&digest);
     hex[..16].to_string()
 }
 

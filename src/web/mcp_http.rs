@@ -10,18 +10,25 @@
 //! validates destinations and honours robots.txt, and it is mounted on the
 //! same listener as the rest of the API.
 
+use std::sync::Arc;
+
 use axum::Router;
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use rmcp::model::{ClientJsonRpcMessage, ServerJsonRpcMessage};
 use rmcp::transport::StreamableHttpService;
 use rmcp::transport::streamable_http_server::StreamableHttpServerConfig;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::session::{
+    ServerSseMessage, SessionId, SessionManager,
+};
 use sha2::{Digest, Sha256};
 
 use super::AppState;
 use super::limiter::ClientAddr;
 use crate::mcp::McpServer;
+use crate::research::stream::shutdown_requested;
 
 /// Path the MCP endpoint is mounted at.
 pub const PATH: &str = "/mcp";
@@ -37,19 +44,125 @@ pub const PATH: &str = "/mcp";
 /// so a public deployment must not answer anonymously.
 pub fn router(state: AppState) -> Router {
     let settings = &state.searcher.settings;
-    let mut config = StreamableHttpServerConfig::default();
+    let mut config = StreamableHttpServerConfig::default().enforce_origin_validation();
     if !settings.mcp.allowed_hosts.is_empty() {
         config = config.with_allowed_hosts(settings.mcp.allowed_hosts.clone());
     }
+    // Cancelling the transport closes its open streams. Without a live sender
+    // there is nothing to wait for.
+    if state.shutdown.has_changed().is_ok() {
+        let token = config.cancellation_token.clone();
+        let shutdown = state.shutdown.clone();
+        tokio::spawn(async move {
+            shutdown_requested(shutdown).await;
+            token.cancel();
+        });
+    }
     let searcher = state.searcher.clone();
+    let pages = Arc::new(searcher.page_reader.clone());
     let service = StreamableHttpService::new(
-        move || McpServer::new(searcher.clone()).map_err(std::io::Error::other),
-        std::sync::Arc::new(LocalSessionManager::default()),
+        move || Ok(McpServer::with_page_reader(searcher.clone(), pages.clone())),
+        Arc::new(BoundedSessions::default()),
         config,
     );
     Router::new()
         .nest_service(PATH, service)
         .layer(axum::middleware::from_fn_with_state(state, protect))
+}
+
+const MAX_SESSIONS: usize = 64;
+
+#[derive(Default)]
+struct BoundedSessions {
+    local: LocalSessionManager,
+    admission: tokio::sync::Mutex<()>,
+}
+
+impl SessionManager for BoundedSessions {
+    type Error = std::io::Error;
+    type Transport = <LocalSessionManager as SessionManager>::Transport;
+
+    async fn create_session(&self) -> Result<(SessionId, Self::Transport), Self::Error> {
+        let _admission = self.admission.lock().await;
+        if self.local.sessions.read().await.len() >= MAX_SESSIONS {
+            return Err(std::io::Error::other("MCP session limit reached"));
+        }
+        self.local
+            .create_session()
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    async fn initialize_session(
+        &self,
+        id: &SessionId,
+        message: ClientJsonRpcMessage,
+    ) -> Result<ServerJsonRpcMessage, Self::Error> {
+        self.local
+            .initialize_session(id, message)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    async fn has_session(&self, id: &SessionId) -> Result<bool, Self::Error> {
+        self.local
+            .has_session(id)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    async fn close_session(&self, id: &SessionId) -> Result<(), Self::Error> {
+        self.local
+            .close_session(id)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    async fn create_stream(
+        &self,
+        id: &SessionId,
+        message: ClientJsonRpcMessage,
+    ) -> Result<impl futures::Stream<Item = ServerSseMessage> + Send + Sync + 'static, Self::Error>
+    {
+        self.local
+            .create_stream(id, message)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    async fn accept_message(
+        &self,
+        id: &SessionId,
+        message: ClientJsonRpcMessage,
+    ) -> Result<(), Self::Error> {
+        self.local
+            .accept_message(id, message)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    async fn create_standalone_stream(
+        &self,
+        id: &SessionId,
+    ) -> Result<impl futures::Stream<Item = ServerSseMessage> + Send + Sync + 'static, Self::Error>
+    {
+        self.local
+            .create_standalone_stream(id)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    async fn resume(
+        &self,
+        id: &SessionId,
+        last_event_id: String,
+    ) -> Result<impl futures::Stream<Item = ServerSseMessage> + Send + Sync + 'static, Self::Error>
+    {
+        self.local
+            .resume(id, last_event_id)
+            .await
+            .map_err(std::io::Error::other)
+    }
 }
 
 /// Constant-time check so a wrong key's length or prefix leaks nothing through
@@ -144,6 +257,10 @@ mod tests {
     }
 
     async fn initialize(app: &Router) -> Response {
+        initialize_with_origin(app, None).await
+    }
+
+    async fn initialize_with_origin(app: &Router, origin: Option<&str>) -> Response {
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -154,19 +271,44 @@ mod tests {
                 "clientInfo": { "name": "test", "version": "1" }
             }
         });
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri(PATH)
+            .header("host", "127.0.0.1:29483")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream");
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
         app.clone()
             .oneshot(
-                axum::http::Request::builder()
-                    .method("POST")
-                    .uri(PATH)
-                    .header("host", "127.0.0.1:29483")
-                    .header("content-type", "application/json")
-                    .header("accept", "application/json, text/event-stream")
+                request
                     .body(Body::from(serde_json::to_vec(&body).unwrap()))
                     .unwrap(),
             )
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn mcp_requires_originless_requests() {
+        let (app, _) = test_app(test_settings());
+        let response = initialize_with_origin(&app, Some("https://untrusted.example")).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(initialize(&app).await.status().is_success());
+    }
+
+    #[tokio::test]
+    async fn sessions_are_capped_and_closing_one_reopens_capacity() {
+        let sessions = BoundedSessions::default();
+        let results =
+            futures::future::join_all((0..MAX_SESSIONS + 2).map(|_| sessions.create_session()))
+                .await;
+        let mut admitted: Vec<_> = results.into_iter().filter_map(Result::ok).collect();
+        assert_eq!(admitted.len(), MAX_SESSIONS);
+        let (id, _transport) = admitted.pop().unwrap();
+        sessions.close_session(&id).await.unwrap();
+        assert!(sessions.create_session().await.is_ok());
     }
 
     #[tokio::test]

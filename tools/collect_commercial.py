@@ -20,7 +20,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-QUESTIONS = json.loads(Path("bench/quality-questions.json").read_text(encoding="utf-8"))["queries"]
+QUESTIONS = json.loads(Path("bench/quality-questions-100.json").read_text(encoding="utf-8"))["queries"]
 
 
 def post(url: str, key: str, body: dict, timeout: float = 60.0) -> dict:

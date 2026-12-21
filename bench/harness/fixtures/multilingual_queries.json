@@ -1,0 +1,104 @@
+{
+  "version": 1,
+  "note": "Offline multilingual ranking fixture (ROADMAP 8.2). Documents are synthetic; the harness indexes them into a throwaway local index and ranks the queries with the release ranking pipeline. Grades: 3 = canonical answer, 2 = closely related, 1 = tangential, absent = not relevant.",
+  "documents": [
+    {
+      "url": "https://docs.example.org/rust/async-runtime",
+      "title": "Tokio runtime worker threads explained",
+      "lang": "en",
+      "body": "The tokio runtime schedules tasks on a fixed set of worker threads. Each worker thread runs a task queue and steals work when idle. Tuning the tokio runtime worker threads changes latency under load. A worker thread parks when no task is ready. Multi-threaded runtime mode gives every core one worker thread."
+    },
+    {
+      "url": "https://docs.example.org/rust/async-channels",
+      "title": "Async channels in Rust",
+      "lang": "en",
+      "body": "An async channel sends values between tasks. Bounded channels apply backpressure to the sender. Channels pair well with a worker pool, though the runtime still owns scheduling."
+    },
+    {
+      "url": "https://blog.example.org/python/asyncio-loop",
+      "title": "The Python asyncio event loop",
+      "lang": "en",
+      "body": "The asyncio event loop multiplexes coroutines on one thread. A task in asyncio is a scheduled coroutine. The loop is single threaded by design."
+    },
+    {
+      "url": "https://blog.example.org/go/goroutine-scheduler",
+      "title": "The Go goroutine scheduler",
+      "lang": "en",
+      "body": "The Go scheduler multiplexes goroutines onto OS threads with work stealing. A goroutine starts with a small stack and grows on demand."
+    },
+    {
+      "url": "https://docs.example.jp/local-index/reindex",
+      "title": "ローカル検索インデックスの再インデックス手順",
+      "lang": "ja",
+      "body": "ローカル検索インデックスを再インデックスするときは、まず書き込みを止めてからインデックスを再構築します。再インデックスの間も検索は読み取り専用で続行できます。ローカル検索インデックスの再インデックスが終わったら、セグメントをマージしてから検索を再開します。"
+    },
+    {
+      "url": "https://docs.example.jp/local-index/tokenizer",
+      "title": "日本語トークナイザーの設定",
+      "lang": "ja",
+      "body": "日本語のクエリはトークナイザーで形態素に分割されます。トークナイザーの設定を変えると再インデックスが必要です。"
+    },
+    {
+      "url": "https://blog.example.jp/search/ranking",
+      "title": "検索ランキングの調整メモ",
+      "lang": "ja",
+      "body": "ランキングは複数の検索元のスコアを統合して決めます。スコアの統合は単純な合計ではなく重み付けです。"
+    },
+    {
+      "url": "https://docs.example.kr/index/antivi-coloring",
+      "title": "탄티비 검색 인덱스 색인 방법",
+      "lang": "ko",
+      "body": "탄티비 검색 인덱스를 색인하려면 문서 스키마를 정의한 뒤 일괄 색인을 실행합니다. 검색 인덱스 색인은 세그먼트 단위로 진행되며 색인 중에도 검색이 가능합니다. 색인이 끝나면 커밋으로 세그먼트를 확정합니다."
+    },
+    {
+      "url": "https://docs.example.kr/nlp/morpheme",
+      "title": "한국어 형태소 분석기 설정",
+      "lang": "ko",
+      "body": "한국어 쿼리는 형태소 분석기를 통해 어간과 조사로 분리됩니다. 형태소 분석기 설정을 바꾸면 색인을 다시 실행해야 합니다."
+    },
+    {
+      "url": "https://blog.example.kr/search/fusion",
+      "title": "검색 융합 점수 정리",
+      "lang": "ko",
+      "body": "여러 검색 원의 점수를 융합할 때는 가중 평균을 사용합니다. 융합 점수는 순위 기반으로도 계산할 수 있습니다."
+    }
+  ],
+  "queries": [
+    {
+      "id": "en-runtime-1",
+      "lang": "en",
+      "query": "tokio runtime worker threads",
+      "relevant": { "https://docs.example.org/rust/async-runtime": 3, "https://docs.example.org/rust/async-channels": 1 }
+    },
+    {
+      "id": "en-runtime-2",
+      "lang": "en",
+      "query": "worker thread task scheduling runtime",
+      "relevant": { "https://docs.example.org/rust/async-runtime": 3, "https://blog.example.org/go/goroutine-scheduler": 1 }
+    },
+    {
+      "id": "ja-index-1",
+      "lang": "ja",
+      "query": "ローカル検索インデックス 再インデックス",
+      "relevant": { "https://docs.example.jp/local-index/reindex": 3, "https://docs.example.jp/local-index/tokenizer": 1 }
+    },
+    {
+      "id": "ja-index-2",
+      "lang": "ja",
+      "query": "検索インデックス 再構築 手順",
+      "relevant": { "https://docs.example.jp/local-index/reindex": 3, "https://docs.example.jp/local-index/tokenizer": 1 }
+    },
+    {
+      "id": "ko-index-1",
+      "lang": "ko",
+      "query": "탄티비 검색 인덱스 색인",
+      "relevant": { "https://docs.example.kr/index/antivi-coloring": 3, "https://docs.example.kr/nlp/morpheme": 1 }
+    },
+    {
+      "id": "ko-index-2",
+      "lang": "ko",
+      "query": "검색 인덱스 색인 방법",
+      "relevant": { "https://docs.example.kr/index/antivi-coloring": 3, "https://docs.example.kr/nlp/morpheme": 1 }
+    }
+  ]
+}

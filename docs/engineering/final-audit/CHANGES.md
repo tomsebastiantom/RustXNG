@@ -44,7 +44,7 @@
 - src/web/mod.rs: `format=json` の抽出器拒否を JSON に整形（413・クエリ不正）、統合テスト
 - src/settings.rs, src/main.rs: `Settings::warnings` と `--check-config` の `warnings`、`MAX_PAGENO` を settings へ移動
 - tools/test_doc_links.py（新規）: README と docs/** の相対リンク検査
-- docs/engineering/RELEASE-PLAN.md: 14 コミット単位・検証コマンド・未検証項目に更新
+- リリース準備で14コミットへの分割案、検証コマンド、未検証項目を記録
 - docs/engineering/final-audit/CANDIDATE-STATE.md（新規）: 監査対象のスナップショット
 - src/metrics.rs, src/web/mod.rs: 応答のステータスクラス別カウンタと `searxng_http_responses_total{status}`
 - src/diagnostics.rs（新規）: readiness 判定を `/readyz` と CLI で共有

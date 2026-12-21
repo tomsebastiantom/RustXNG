@@ -17,6 +17,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::locales;
 
+/// Largest configurable timeout, one year; far larger values overflow clocks.
+pub const MAX_TIMEOUT_SECONDS: u64 = 365 * 24 * 60 * 60;
+
+/// Converts configured seconds, rejecting negative, non-finite and huge values.
+pub fn timeout_from_secs(seconds: f64) -> Option<std::time::Duration> {
+    std::time::Duration::try_from_secs_f64(seconds)
+        .ok()
+        .filter(|duration| *duration <= std::time::Duration::from_secs(MAX_TIMEOUT_SECONDS))
+}
+
 /// Default seconds the server drains in-flight requests after a stop signal.
 fn default_shutdown_grace() -> u64 {
     10
@@ -76,16 +86,35 @@ pub enum SettingsError {
         #[source]
         source: std::io::Error,
     },
-    #[error("invalid settings file: {0}")]
+    #[error("invalid settings file{}", toml_error_location(.0))]
     Parse(#[from] toml::de::Error),
     #[error("invalid settings: {0}")]
     Validation(String),
 }
 
+fn toml_error_location(error: &toml::de::Error) -> String {
+    // Both the source excerpt and the parser message can include config values.
+    let diagnostic = error.to_string();
+    let location = diagnostic
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("TOML parse error at line "))
+        .and_then(|line| line.split_once(", column "))
+        .and_then(|(line, column)| {
+            Some((line.parse::<usize>().ok()?, column.parse::<usize>().ok()?))
+        });
+    location.map_or_else(String::new, |(line, column)| {
+        format!(" at line {line}, column {column}")
+    })
+}
+
+const SETTINGS_SCHEMA_VERSION: u32 = 1;
+
 /// Top level settings object.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
+    pub settings_schema_version: u32,
     /// When true the engines of the defaults and of the user file are merged.
     pub use_default_settings: Option<bool>,
     pub general: General,
@@ -112,6 +141,34 @@ pub struct Settings {
     /// Accepted for compatibility with SearXNG configs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doi_resolvers: Option<toml::Table>,
+    /// The built-in profile this configuration was loaded from. Not a
+    /// settings file field: `--profile` / `RUSTXNG_PROFILE` selects it, and a
+    /// user file only layers on top of it.
+    #[serde(skip)]
+    pub profile: Profile,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            settings_schema_version: SETTINGS_SCHEMA_VERSION,
+            use_default_settings: None,
+            general: General::default(),
+            server: Server::default(),
+            search: Search::default(),
+            ui: Ui::default(),
+            outgoing: Outgoing::default(),
+            engines: Vec::new(),
+            plugins: Plugins::default(),
+            cache: CacheSettings::default(),
+            research: ResearchSettings::default(),
+            fetch: FetchSettings::default(),
+            mcp: McpSettings::default(),
+            categories_as_tabs: Vec::new(),
+            doi_resolvers: None,
+            profile: Profile::Standard,
+        }
+    }
 }
 
 pub(crate) const MAX_RESEARCH_DEADLINE: u64 = 3600;
@@ -807,7 +864,7 @@ impl Default for Search {
             wikipedia_index_path: String::new(),
             official_sites: true,
             official_sites_weight: 1.0,
-            official_sites_wait_ms: 400,
+            official_sites_wait_ms: 1_500,
             engine_allowlist: Vec::new(),
             engine_priority: Vec::new(),
             raw_content_chars: 8_000,
@@ -1097,7 +1154,7 @@ impl Settings {
             let mut bytes = [0u8; 32];
             getrandom::fill(&mut bytes)
                 .map_err(|error| format!("cannot generate a proxy signing key: {error}"))?;
-            self.server.secret_key = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            self.server.secret_key = crate::engine::util::hex_encode(&bytes);
         }
         Ok(())
     }
@@ -1209,6 +1266,7 @@ impl Settings {
                 None => Settings::defaults(),
             },
         };
+        settings.profile = profile;
         settings.apply_env();
         settings.validate()?;
         Ok(settings)
@@ -1289,6 +1347,16 @@ impl Settings {
 
     /// Validate the settings the way upstream does before starting.
     pub fn validate(&self) -> Result<(), SettingsError> {
+        if self.settings_schema_version != SETTINGS_SCHEMA_VERSION {
+            return Err(SettingsError::Validation(format!(
+                "settings_schema_version must be {SETTINGS_SCHEMA_VERSION}"
+            )));
+        }
+        if std::time::Duration::try_from_secs_f64(self.outgoing.keepalive_expiry).is_err() {
+            return Err(SettingsError::Validation(
+                "outgoing.keepalive_expiry must be a finite, nonnegative duration".into(),
+            ));
+        }
         if let Some(engine) = self
             .engines
             .iter()
@@ -1297,6 +1365,11 @@ impl Settings {
             return Err(SettingsError::Validation(format!(
                 "engine {:?} needs `engine` (only entries that override a default engine by name may leave it out)",
                 engine.name
+            )));
+        }
+        if self.server.shutdown_grace > MAX_TIMEOUT_SECONDS {
+            return Err(SettingsError::Validation(format!(
+                "server.shutdown_grace must be at most {MAX_TIMEOUT_SECONDS} seconds"
             )));
         }
         if self.server.port == 0 {
@@ -1329,34 +1402,32 @@ impl Settings {
                 "search.safe_search must be 0, 1 or 2".into(),
             ));
         }
-        if !self.fetch.timeout.is_finite()
-            || self.fetch.timeout <= 0.0
-            || std::time::Duration::try_from_secs_f64(self.fetch.timeout).is_err()
-        {
+        if self.fetch.timeout <= 0.0 || timeout_from_secs(self.fetch.timeout).is_none() {
             return Err(SettingsError::Validation(
                 "fetch.timeout must be a finite positive duration".into(),
             ));
         }
-        if !self.search.timeout_limit.is_finite()
-            || self.search.timeout_limit <= 0.0
-            || std::time::Duration::try_from_secs_f64(self.search.timeout_limit).is_err()
+        if self.search.timeout_limit <= 0.0
+            || timeout_from_secs(self.search.timeout_limit).is_none()
         {
             return Err(SettingsError::Validation(
                 "search.timeout_limit must be a finite positive duration".into(),
             ));
         }
-        if !self.search.early_stop_grace.is_finite()
-            || self.search.early_stop_grace < 0.0
-            || std::time::Duration::try_from_secs_f64(self.search.early_stop_grace).is_err()
-        {
+        if timeout_from_secs(self.search.early_stop_grace).is_none() {
             return Err(SettingsError::Validation(
                 "search.early_stop_grace must be a finite non-negative duration".into(),
             ));
         }
-        if self.outgoing.request_timeout <= 0.0 || self.outgoing.max_request_timeout <= 0.0 {
-            return Err(SettingsError::Validation(
-                "outgoing timeouts must be positive".into(),
-            ));
+        for seconds in [
+            self.outgoing.request_timeout,
+            self.outgoing.max_request_timeout,
+        ] {
+            if seconds <= 0.0 || timeout_from_secs(seconds).is_none() {
+                return Err(SettingsError::Validation(
+                    "outgoing timeouts must be positive finite durations".into(),
+                ));
+            }
         }
         if self.outgoing.max_request_timeout < self.outgoing.request_timeout {
             return Err(SettingsError::Validation(
@@ -1388,6 +1459,15 @@ impl Settings {
             if engine.engine.trim().is_empty() {
                 return Err(SettingsError::Validation(format!(
                     "engine {:?} needs an engine type",
+                    engine.name
+                )));
+            }
+            // Zero and negative values are clamped when the engine is built.
+            if let Some(seconds) = engine.timeout
+                && (!seconds.is_finite() || seconds > MAX_TIMEOUT_SECONDS as f64)
+            {
+                return Err(SettingsError::Validation(format!(
+                    "engine {:?}: timeout must be a finite duration in seconds",
                     engine.name
                 )));
             }
@@ -1515,6 +1595,11 @@ impl Settings {
                 )));
             }
         }
+        if self.search.max_ban_time_on_fail > MAX_SUSPENSION_SECONDS {
+            return Err(SettingsError::Validation(format!(
+                "search.max_ban_time_on_fail must be at most {MAX_SUSPENSION_SECONDS} seconds"
+            )));
+        }
         if self.search.empty_result_cooldown > MAX_SUSPENSION_SECONDS {
             return Err(SettingsError::Validation(format!(
                 "search.empty_result_cooldown must be at most {MAX_SUSPENSION_SECONDS} seconds"
@@ -1596,9 +1681,10 @@ impl Settings {
                 }
                 let url = self.cache.url.trim();
                 if !(url.starts_with("redis://") || url.starts_with("valkey://")) {
-                    return Err(SettingsError::Validation(format!(
-                        "cache.url must start with redis:// or valkey://, got {url:?}"
-                    )));
+                    // The URL may carry credentials; never echo it.
+                    return Err(SettingsError::Validation(
+                        "cache.url must start with redis:// or valkey://".into(),
+                    ));
                 }
             }
             other => {
@@ -1622,6 +1708,13 @@ impl Settings {
                     "{name} must be greater than 0"
                 )));
             }
+        }
+        // `Semaphore::new` panics above this.
+        let max_permits = tokio::sync::Semaphore::MAX_PERMITS;
+        if self.research.max_concurrency > max_permits {
+            return Err(SettingsError::Validation(format!(
+                "research.max_concurrency must be at most {max_permits}"
+            )));
         }
         if !(1..=MAX_RESEARCH_DEADLINE).contains(&self.research.deadline) {
             return Err(SettingsError::Validation(format!(
@@ -1711,9 +1804,6 @@ impl Settings {
         // the built-in default is called out instead of silently doing nothing.
         let unimplemented =
             |key: &str| format!("{key} is accepted for compatibility but not implemented");
-        if self.general.debug {
-            warnings.push(unimplemented("general.debug"));
-        }
         if self
             .server
             .http_protocol_version
@@ -1721,13 +1811,6 @@ impl Settings {
             .is_some_and(|value| !value.is_empty())
         {
             warnings.push(unimplemented("server.http_protocol_version"));
-        }
-        let outgoing = Outgoing::default();
-        if self.outgoing.pool_connections != outgoing.pool_connections {
-            warnings.push(unimplemented("outgoing.pool_connections"));
-        }
-        if self.outgoing.keepalive_expiry != outgoing.keepalive_expiry {
-            warnings.push(unimplemented("outgoing.keepalive_expiry"));
         }
         if self.ui.search_on_category_select != Ui::default().search_on_category_select {
             warnings.push(unimplemented("ui.search_on_category_select"));
@@ -1770,16 +1853,17 @@ impl Settings {
         self.search.languages.clone()
     }
 
-    /// The base URL used for absolute links in feeds/opensearch.
+    /// The base URL of absolute links, without a trailing slash.
     pub fn base_url(&self) -> String {
-        self.server.base_url.clone().unwrap_or_else(|| {
+        let base = self.server.base_url.clone().unwrap_or_else(|| {
             let host = if self.server.bind_address == "0.0.0.0" {
                 "localhost"
             } else {
                 self.server.bind_address.as_str()
             };
             format!("http://{host}:{}", self.server.port)
-        })
+        });
+        base.trim_end_matches('/').to_string()
     }
 }
 
@@ -2564,6 +2648,12 @@ engines:
         settings.cache.backend = "valkey".into();
         settings.cache.url = "http://127.0.0.1:6379".into();
         assert!(settings.validate().is_err(), "valkey needs a redis URL");
+        settings.cache.url = "rediss://cache-user:cache-password@cache.example:6379".into();
+        let error = settings.validate().unwrap_err().to_string();
+        assert!(error.contains("cache.url must start with"), "{error}");
+        for secret in ["cache-user", "cache-password", "cache.example"] {
+            assert!(!error.contains(secret), "{error}");
+        }
         settings.cache.url = "redis://127.0.0.1:6379/0".into();
         settings.validate().expect("a redis URL is accepted");
         settings.cache.ttl = 0;
@@ -2870,9 +2960,16 @@ engines:
         let warnings = settings.warnings();
         for key in [
             "general.debug",
-            "server.http_protocol_version",
             "outgoing.pool_connections",
             "outgoing.keepalive_expiry",
+        ] {
+            assert!(
+                !warnings.iter().any(|warning| warning.contains(key)),
+                "{key}: {warnings:?}"
+            );
+        }
+        for key in [
+            "server.http_protocol_version",
             "ui.search_on_category_select",
             "ui.hotkeys",
             "doi_resolvers",
@@ -2921,6 +3018,18 @@ engines:
         assert!(settings.validate().is_err());
         settings.research.max_queries = 5;
         settings.validate().expect("the defaults are valid");
+    }
+
+    #[test]
+    fn research_concurrency_is_bounded_by_the_semaphore() {
+        let mut settings = Settings::defaults();
+        settings.research.max_concurrency = tokio::sync::Semaphore::MAX_PERMITS;
+        settings.validate().expect("the semaphore limit is valid");
+        for value in [tokio::sync::Semaphore::MAX_PERMITS + 1, usize::MAX] {
+            settings.research.max_concurrency = value;
+            let error = settings.validate().unwrap_err().to_string();
+            assert!(error.contains("research.max_concurrency"), "{error}");
+        }
     }
 
     #[test]

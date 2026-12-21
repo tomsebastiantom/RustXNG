@@ -10,14 +10,16 @@
 //! of reduced page text. Nothing is invented: every field carries the
 //! selector or JSON-LD path it came from.
 
-use std::collections::BTreeSet;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
 use rmcp::schemars::{self, JsonSchema};
-use scraper::{Html, Selector};
+use scraper::{ElementRef, Html, Selector};
 use tokio::time::Instant;
 
-use crate::crawl::{page_links, sitemap_locations};
+use crate::content::{parse_html, run_parser};
+use crate::crawl::{page_links_limited, sitemap_locations};
 use crate::fetch::PageReader;
 use crate::research::CancelToken;
 use crate::robots::Robots;
@@ -36,6 +38,17 @@ const MAX_SEED_LINKS: usize = 2_000;
 pub const MAX_RECORDS: usize = 200;
 /// Most characters of a field value.
 const MAX_FIELD_CHARS: usize = 2_000;
+/// Most characters of a field name, which for JSON-LD is the whole key path.
+const MAX_KEY_CHARS: usize = 256;
+/// Most fields of one record.
+const MAX_RECORD_FIELDS: usize = 256;
+/// Most bytes all records of one page hold together.
+const MAX_EXTRACTED_BYTES: usize = 1024 * 1024;
+/// Deepest JSON-LD object or array that is still flattened.
+const MAX_JSON_DEPTH: usize = 32;
+/// Nodes and text bytes one page may make the record builders visit. Nested
+/// tables and lists are read once per level, so size alone is no bound.
+const MAX_EXTRACTION_WORK: usize = 32 * 1024 * 1024;
 
 /// Where one URL in a `/map` answer came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -185,7 +198,11 @@ pub(crate) async fn map_site_with_deadline(
             }
             None => break,
         };
-        match sitemap_locations(text.as_bytes(), MAX_MAP_URLS) {
+        let parse = run_parser(move || sitemap_locations(text.as_bytes(), MAX_MAP_URLS));
+        let Some(parsed) = map_fetch(deadline, cancel, parse).await else {
+            break;
+        };
+        match parsed.and_then(|locations| locations) {
             Ok((is_index, locations)) => {
                 used_sitemap = true;
                 if is_index {
@@ -232,17 +249,17 @@ pub(crate) async fn map_site_with_deadline(
         None
     };
     if let Some((text, final_url)) = seed_body {
-        let document = Html::parse_document(&text);
         let base = reqwest::Url::parse(&final_url).unwrap_or_else(|_| seed_url.clone());
-        // A `<meta http-equiv=refresh>` is a page-declared navigation like
-        // any anchor — a redirect stub's target should appear in the map.
-        // Normalise every candidate like the sitemap entries: raw resolved
-        // URLs would dedupe badly against each other.
-        for link in crate::content::meta_refresh_target(&document, Some(&base))
+        let parse = run_parser(move || seed_links(&text, &base));
+        let links = match map_fetch(deadline, cancel, parse).await {
+            Some(parsed) => parsed.and_then(|links| links).unwrap_or_else(|error| {
+                errors.push(format!("{seed}: {error}"));
+                Vec::new()
+            }),
+            None => Vec::new(),
+        };
+        for link in links
             .into_iter()
-            .chain(page_links(&document, &base))
-            .take(MAX_SEED_LINKS)
-            .filter_map(|link| crate::crawl::normalize_url(&link))
             .filter(|link| same_origin(&seed_url, link))
         {
             if urls.len() >= limit {
@@ -280,6 +297,19 @@ pub(crate) async fn map_site_with_deadline(
     })
 }
 
+/// The pages a seed page leads to, normalised like the sitemap entries.
+fn seed_links(body: &str, base: &reqwest::Url) -> Result<Vec<String>, String> {
+    let document = parse_html(body)?;
+    // A `<meta http-equiv=refresh>` is a page-declared navigation like any
+    // anchor — a redirect stub's target should appear in the map.
+    Ok(crate::content::meta_refresh_target(&document, Some(base))
+        .into_iter()
+        .chain(page_links_limited(&document, base, MAX_SEED_LINKS))
+        .take(MAX_SEED_LINKS)
+        .filter_map(|link| crate::crawl::normalize_url(&link))
+        .collect())
+}
+
 async fn map_fetch<T>(
     deadline: Instant,
     cancel: &CancelToken,
@@ -314,7 +344,12 @@ pub struct Record {
 /// otherwise — a prose page without semantic containers may still carry site
 /// chrome in its text. A page with neither a title nor readable text yields
 /// no record at all: an empty record would look like a match.
-fn document_record(url: &str, document: &Html) -> Vec<Record> {
+fn document_record(
+    url: &str,
+    document: &Html,
+    budget: &ExtractionBudget,
+    text_chars: usize,
+) -> Vec<Record> {
     let mut fields = std::collections::BTreeMap::new();
     if let Some(title) = document
         .select(&Selector::parse("title").expect("static selector"))
@@ -322,23 +357,19 @@ fn document_record(url: &str, document: &Html) -> Vec<Record> {
     {
         let title: String = title.text().collect::<String>().trim().to_string();
         if !title.is_empty() {
-            fields.insert(
-                "title".to_string(),
-                title.chars().take(MAX_FIELD_CHARS).collect(),
-            );
+            let title = budget.cut(&title, MAX_FIELD_CHARS).to_string();
+            fields.insert("title".to_string(), title);
         }
     }
-    let text = crate::content::main_text(document);
+    let text = crate::content::main_text_limited(document, text_chars);
     let text = text.trim();
     if text.is_empty() && fields.is_empty() {
         return Vec::new();
     }
     fields.insert("url".to_string(), url.to_string());
     if !text.is_empty() {
-        fields.insert(
-            "text".to_string(),
-            text.chars().take(MAX_FIELD_CHARS).collect(),
-        );
+        let text = budget.cut(text, MAX_FIELD_CHARS).to_string();
+        fields.insert("text".to_string(), text);
     }
     vec![Record {
         id: None,
@@ -354,128 +385,280 @@ pub struct ExtractReport {
     pub url: String,
     /// Records found, in document order.
     pub records: Vec<Record>,
-    /// Whether a limit or interruption cut the map short.
+    /// Whether the page held more than the limits let through.
     pub truncated: bool,
     /// Wall time for the fetch plus extraction — parity with `ScrapeResult`.
     pub elapsed_ms: u64,
 }
 
-/// Flatten a JSON value into `path -> scalar` pairs.
-fn flatten(
-    value: &serde_json::Value,
-    prefix: &str,
-    out: &mut std::collections::BTreeMap<String, String>,
-) {
-    match value {
-        serde_json::Value::Object(map) => {
-            for (key, value) in map {
-                let path = if prefix.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{prefix}.{key}")
-                };
-                flatten(value, &path, out);
+/// What the record builders may still spend on one page.
+struct ExtractionBudget {
+    bytes: Cell<usize>,
+    work: Cell<usize>,
+    /// Something was left out because a bound was reached.
+    clipped: Cell<bool>,
+}
+
+impl ExtractionBudget {
+    fn new() -> Self {
+        Self {
+            bytes: Cell::new(MAX_EXTRACTED_BYTES),
+            work: Cell::new(MAX_EXTRACTION_WORK),
+            clipped: Cell::new(false),
+        }
+    }
+
+    fn spend(&self, left: &Cell<usize>, amount: usize) -> bool {
+        let rest = left.get().checked_sub(amount);
+        left.set(rest.unwrap_or(0));
+        if rest.is_none() {
+            self.clipped.set(true);
+        }
+        rest.is_some()
+    }
+
+    fn keep(&self, bytes: usize) -> bool {
+        self.spend(&self.bytes, bytes)
+    }
+
+    fn visit(&self, amount: usize) -> bool {
+        self.spend(&self.work, amount)
+    }
+
+    /// The descendants of `root` with one of the given names.
+    fn select<'a>(
+        &self,
+        root: ElementRef<'a>,
+        names: &'static [&'static str],
+    ) -> impl Iterator<Item = ElementRef<'a>> {
+        root.descendants()
+            .skip(1)
+            .take_while(|_| self.visit(1))
+            .filter_map(ElementRef::wrap)
+            .filter(move |element| names.contains(&element.value().name()))
+    }
+
+    /// Remembers that content was left out, when `cut` says so.
+    fn note_cut(&self, cut: bool) {
+        if cut {
+            self.clipped.set(true);
+        }
+    }
+
+    /// The first `max_chars` characters of `text`.
+    fn cut<'t>(&self, text: &'t str, max_chars: usize) -> &'t str {
+        let kept = crate::content::utf8_prefix(text, max_chars);
+        self.note_cut(kept.len() < text.len());
+        kept
+    }
+
+    /// The text of `root` with its whitespace collapsed, cut at `max_chars`.
+    fn text(&self, root: ElementRef<'_>, max_chars: usize) -> String {
+        let (text, cut) = self.probe_text(root, max_chars);
+        self.note_cut(cut);
+        text
+    }
+
+    /// [`text`](Self::text), and whether it was cut, for text that may go unused.
+    fn probe_text(&self, root: ElementRef<'_>, max_chars: usize) -> (String, bool) {
+        let mut out = String::new();
+        let mut chars = 0;
+        let mut space = false;
+        for node in root.descendants() {
+            let text = node.value().as_text().map_or("", |text| &**text);
+            if !self.visit(1 + text.len()) {
+                break;
+            }
+            for character in text.chars() {
+                if character.is_whitespace() {
+                    space = !out.is_empty();
+                    continue;
+                }
+                if space && chars < max_chars {
+                    out.push(' ');
+                    chars += 1;
+                    space = false;
+                }
+                if chars >= max_chars {
+                    return (out, true);
+                }
+                out.push(character);
+                chars += 1;
             }
         }
-        serde_json::Value::Array(items) => {
-            for (index, item) in items.iter().enumerate() {
-                let path = format!("{prefix}[{index}]");
-                flatten(item, &path, out);
-            }
-        }
-        serde_json::Value::String(text) => {
-            let text = text.trim();
-            if !text.is_empty() {
-                out.insert(
-                    prefix.to_string(),
-                    text.chars().take(MAX_FIELD_CHARS).collect(),
-                );
-            }
-        }
-        serde_json::Value::Number(number) => {
-            out.insert(prefix.to_string(), number.to_string());
-        }
-        serde_json::Value::Bool(flag) => {
-            out.insert(prefix.to_string(), flag.to_string());
-        }
-        serde_json::Value::Null => {}
+        (out, false)
     }
 }
 
-/// Every `<script type="application/ld+json">` object on the page.
-fn jsonld_records(document: &Html) -> Vec<Record> {
+/// The fields of one record, bounded in number, name length and size.
+struct Fields<'b> {
+    values: BTreeMap<String, String>,
+    budget: &'b ExtractionBudget,
+}
+
+impl<'b> Fields<'b> {
+    fn new(budget: &'b ExtractionBudget) -> Self {
+        Self {
+            values: BTreeMap::new(),
+            budget,
+        }
+    }
+
+    /// Adds a field; `false` means the record takes no more of them.
+    fn insert(&mut self, name: &str, value: &str) -> bool {
+        if self.values.len() >= MAX_RECORD_FIELDS && !self.values.contains_key(name) {
+            self.budget.clipped.set(true);
+            return false;
+        }
+        let value = self.budget.cut(value, MAX_FIELD_CHARS);
+        if !self.budget.keep(name.len() + value.len()) {
+            return false;
+        }
+        self.values.insert(name.to_string(), value.to_string());
+        true
+    }
+
+    /// Adds the scalars of a JSON value under their key paths.
+    fn flatten(&mut self, value: &serde_json::Value, path: &mut String, depth: usize) -> bool {
+        match value {
+            serde_json::Value::Object(_) | serde_json::Value::Array(_)
+                if depth >= MAX_JSON_DEPTH =>
+            {
+                self.budget.clipped.set(true);
+                true
+            }
+            serde_json::Value::Object(map) => map.iter().all(|(key, value)| {
+                let dot = if path.is_empty() { "" } else { "." };
+                self.flatten_under(&[dot, key], value, path, depth)
+            }),
+            serde_json::Value::Array(items) => items.iter().enumerate().all(|(index, item)| {
+                self.flatten_under(&["[", &index.to_string(), "]"], item, path, depth)
+            }),
+            serde_json::Value::String(text) => {
+                let text = text.trim();
+                text.is_empty() || self.insert(path, text)
+            }
+            serde_json::Value::Number(number) => self.insert(path, &number.to_string()),
+            serde_json::Value::Bool(flag) => self.insert(path, &flag.to_string()),
+            serde_json::Value::Null => true,
+        }
+    }
+
+    fn flatten_under(
+        &mut self,
+        segment: &[&str],
+        value: &serde_json::Value,
+        path: &mut String,
+        depth: usize,
+    ) -> bool {
+        let parent = path.len();
+        path.extend(segment.iter().copied());
+        // A shortened path would name another field, so the branch is dropped.
+        let more = if path.chars().count() > MAX_KEY_CHARS {
+            self.budget.clipped.set(true);
+            true
+        } else {
+            self.flatten(value, path, depth + 1)
+        };
+        path.truncate(parent);
+        more
+    }
+}
+
+/// The record of one JSON-LD node, or `None` when it has no scalar.
+fn jsonld_record(
+    node: &serde_json::Value,
+    path: String,
+    budget: &ExtractionBudget,
+) -> Option<Record> {
+    let mut fields = Fields::new(budget);
+    fields.flatten(node, &mut String::new(), 0);
+    if fields.values.is_empty() {
+        return None;
+    }
+    let id = node
+        .get("@id")
+        .and_then(|id| id.as_str())
+        .map(|id| budget.cut(id, MAX_FIELD_CHARS))
+        .filter(|id| budget.keep(id.len()));
+    Some(Record {
+        id: id.map(str::to_string),
+        path,
+        fields: fields.values,
+        source: "jsonld",
+    })
+}
+
+fn jsonld_parse_error(index: usize, error: &serde_json::Error) -> String {
+    format!("script[{index}]: invalid JSON-LD ({error})")
+}
+
+/// Up to `limit` objects of `<script type="application/ld+json">` elements.
+fn jsonld_records(document: &Html, limit: usize, budget: &ExtractionBudget) -> Vec<Record> {
     let Ok(selector) = Selector::parse(r#"script[type="application/ld+json"]"#) else {
         return Vec::new();
     };
     let mut records = Vec::new();
     for (index, element) in document.select(&selector).enumerate() {
+        if records.len() >= limit || budget.bytes.get() == 0 {
+            break;
+        }
         let raw = element.text().collect::<String>();
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            continue;
+        let value = match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::debug!("{}", jsonld_parse_error(index, &error));
+                continue;
+            }
         };
         // A graph container holds several records; anything else is one record.
         if let Some(graph) = value.get("@graph").and_then(|g| g.as_array()) {
             for (position, item) in graph.iter().enumerate() {
-                let mut fields = std::collections::BTreeMap::new();
-                flatten(item, "", &mut fields);
-                if fields.is_empty() {
-                    continue;
+                if records.len() >= limit || budget.bytes.get() == 0 {
+                    break;
                 }
-                records.push(Record {
-                    id: item.get("@id").and_then(|v| v.as_str()).map(str::to_string),
-                    path: format!("script[{index}].@graph[{position}]"),
-                    fields,
-                    source: "jsonld",
-                });
+                let path = format!("script[{index}].@graph[{position}]");
+                records.extend(jsonld_record(item, path, budget));
             }
             continue;
         }
-        let mut fields = std::collections::BTreeMap::new();
-        flatten(&value, "", &mut fields);
-        if fields.is_empty() {
-            continue;
-        }
-        records.push(Record {
-            id: value
-                .get("@id")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
-            path: format!("script[{index}]"),
-            fields,
-            source: "jsonld",
-        });
+        records.extend(jsonld_record(&value, format!("script[{index}]"), budget));
     }
     records
 }
 
-/// Definition lists as one record per `dt`/`dd` pair group.
-fn definition_records(document: &Html) -> Vec<Record> {
-    let (Ok(list_selector), Ok(term_selector)) = (Selector::parse("dl"), Selector::parse("dt, dd"))
-    else {
-        return Vec::new();
-    };
+/// Definition lists as one record per list, up to `limit` of them.
+fn definition_records(document: &Html, limit: usize, budget: &ExtractionBudget) -> Vec<Record> {
     let mut records = Vec::new();
-    for (index, list) in document.select(&list_selector).enumerate() {
-        let mut fields = std::collections::BTreeMap::new();
-        let mut pending: Option<String> = None;
-        for child in list.select(&term_selector) {
-            let text = child.text().collect::<String>();
-            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if text.is_empty() {
-                continue;
-            }
+    for (index, list) in budget.select(document.root_element(), &["dl"]).enumerate() {
+        if records.len() >= limit {
+            break;
+        }
+        let mut fields = Fields::new(budget);
+        let mut pending: Option<(String, bool)> = None;
+        for child in budget.select(list, &["dt", "dd"]) {
             if child.value().name() == "dt" {
-                pending = Some(text.chars().take(MAX_FIELD_CHARS).collect());
-            } else if let Some(term) = pending.take() {
-                let value: String = text.chars().take(MAX_FIELD_CHARS).collect();
-                fields.insert(term, value);
+                let (term, cut) = budget.probe_text(child, MAX_KEY_CHARS);
+                if !term.is_empty() {
+                    pending = Some((term, cut));
+                }
+            } else if pending.is_some() {
+                let value = budget.text(child, MAX_FIELD_CHARS);
+                if !value.is_empty()
+                    && let Some((term, cut)) = pending.take()
+                {
+                    budget.note_cut(cut);
+                    if !fields.insert(&term, &value) {
+                        break;
+                    }
+                }
             }
         }
-        if !fields.is_empty() {
+        if !fields.values.is_empty() {
             records.push(Record {
                 id: None,
                 path: format!("dl[{index}]"),
-                fields,
+                fields: fields.values,
                 source: "definition-list",
             });
         }
@@ -484,62 +667,60 @@ fn definition_records(document: &Html) -> Vec<Record> {
 }
 
 /// The first row of a table as field names, one record per following row.
-fn table_records(document: &Html, limit: usize) -> Vec<Record> {
-    let (Ok(table_selector), Ok(row_selector), Ok(cell_selector)) = (
-        Selector::parse("table"),
-        Selector::parse("tr"),
-        Selector::parse("th, td"),
-    ) else {
-        return Vec::new();
-    };
+fn table_records(document: &Html, limit: usize, budget: &ExtractionBudget) -> Vec<Record> {
+    const CELLS: &[&str] = &["th", "td"];
     let mut records = Vec::new();
-    for (index, table) in document.select(&table_selector).enumerate() {
-        let mut rows = table.select(&row_selector);
+    for (index, table) in budget
+        .select(document.root_element(), &["table"])
+        .enumerate()
+    {
+        if records.len() >= limit {
+            break;
+        }
+        let mut rows = budget.select(table, &["tr"]);
         let Some(header) = rows.next() else {
             continue;
         };
-        let names: Vec<String> = header
-            .select(&cell_selector)
-            .map(|cell| {
-                cell.text()
-                    .collect::<String>()
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .filter(|name| !name.is_empty())
+        // One name past the limit tells a full header from a cut one.
+        let mut names: Vec<(String, bool)> = budget
+            .select(header, CELLS)
+            .map(|cell| budget.probe_text(cell, MAX_KEY_CHARS))
+            .filter(|(name, _)| !name.is_empty())
+            .take(MAX_RECORD_FIELDS + 1)
             .collect();
+        // Layout tables yield no records, so what they hold was not cut.
         if names.len() < 2 {
             continue;
         }
+        budget.note_cut(names.len() > MAX_RECORD_FIELDS || names.iter().any(|(_, cut)| *cut));
+        names.truncate(MAX_RECORD_FIELDS);
         for (row_index, row) in rows.enumerate() {
-            if records.len() >= limit {
+            if records.len() >= limit || budget.bytes.get() == 0 {
                 break;
             }
-            let cells: Vec<String> = row
-                .select(&cell_selector)
-                .map(|cell| {
-                    cell.text()
-                        .collect::<String>()
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
+            let mut columns = budget.select(row, CELLS);
+            let cells: Vec<(String, bool)> = columns
+                .by_ref()
+                .take(names.len())
+                .map(|cell| budget.probe_text(cell, MAX_FIELD_CHARS))
                 .collect();
             if cells.len() < 2 {
                 continue;
             }
-            let mut fields = std::collections::BTreeMap::new();
-            for (name, value) in names.iter().zip(cells.iter()) {
-                if !value.is_empty() {
-                    fields.insert(name.clone(), value.chars().take(MAX_FIELD_CHARS).collect());
+            // Cells without a header name have no field to go to.
+            let unnamed = columns.any(|cell| !budget.probe_text(cell, 1).0.is_empty());
+            budget.note_cut(unnamed || cells.iter().any(|(_, cut)| *cut));
+            let mut fields = Fields::new(budget);
+            for ((name, _), (value, _)) in names.iter().zip(&cells) {
+                if !value.is_empty() && !fields.insert(name, value) {
+                    break;
                 }
             }
-            if !fields.is_empty() {
+            if !fields.values.is_empty() {
                 records.push(Record {
                     id: None,
                     path: format!("table[{index}].row[{row_index}]"),
-                    fields,
+                    fields: fields.values,
                     source: "table",
                 });
             }
@@ -559,20 +740,43 @@ fn table_records(document: &Html, limit: usize) -> Vec<Record> {
 /// `/scrape` shares this: it fetches and parses a page once, then derives
 /// every requested format — records included — from that single document.
 pub fn records_from_document(url: &str, document: &Html, limit: usize) -> Vec<Record> {
+    bounded_records(url, document, limit).0
+}
+
+/// [`records_from_document`] with a caller-selected prose fallback text limit.
+/// The record field-size cap still applies.
+pub fn records_from_document_with_text_limit(
+    url: &str,
+    document: &Html,
+    limit: usize,
+    text_chars: usize,
+) -> Vec<Record> {
+    bounded_records_with_text_limit(url, document, limit, text_chars).0
+}
+
+/// [`records_from_document`], and whether a size bound left something out.
+fn bounded_records(url: &str, document: &Html, limit: usize) -> (Vec<Record>, bool) {
+    bounded_records_with_text_limit(url, document, limit, MAX_FIELD_CHARS)
+}
+
+fn bounded_records_with_text_limit(
+    url: &str,
+    document: &Html,
+    limit: usize,
+    text_chars: usize,
+) -> (Vec<Record>, bool) {
+    let budget = ExtractionBudget::new();
     // Every format the page carries is kept, not just the first that
     // answers: a page may publish JSON-LD *and* a spec table, and each
     // record already carries its `source` for a caller to filter on.
-    let mut records = jsonld_records(document);
-    records.extend(definition_records(document));
-    // The collector gets the same bound the caller passed, so the +1
-    // truncation probe works for tables too — a hard `MAX_RECORDS` cap
-    // here would report `truncated: false` at exactly `limit` rows.
-    records.extend(table_records(document, limit));
+    let mut records = jsonld_records(document, limit, &budget);
+    records.extend(definition_records(document, limit - records.len(), &budget));
+    records.extend(table_records(document, limit - records.len(), &budget));
     if records.is_empty() {
-        records = document_record(url, document);
+        records = document_record(url, document, &budget, text_chars);
+        records.truncate(limit);
     }
-    records.truncate(limit);
-    records
+    (records, budget.clipped.get())
 }
 
 /// Extract structured records from one page.
@@ -582,17 +786,34 @@ pub async fn extract(
     limit: usize,
     language: &crate::fetch::AcceptLanguage,
 ) -> Result<ExtractReport, String> {
+    extract_with_text_limit(reader, url, limit, MAX_FIELD_CHARS, language).await
+}
+
+/// [`extract`] with a caller-selected prose fallback text limit.
+/// The record field-size cap still applies.
+pub async fn extract_with_text_limit(
+    reader: &PageReader,
+    url: &str,
+    limit: usize,
+    text_chars: usize,
+    language: &crate::fetch::AcceptLanguage,
+) -> Result<ExtractReport, String> {
     let limit = limit.clamp(1, MAX_RECORDS);
     let started = std::time::Instant::now();
     let (text, final_url) = body_resolved(reader, url, language).await?;
-    let document = Html::parse_document(&text);
-    // One record past the caller's limit is the truncation probe: it tells
-    // the report whether the page held more than was asked for.
-    let mut records = records_from_document(&final_url, &document, limit + 1);
-    let truncated = records.len() > limit;
-    records.truncate(limit);
+    let (url, records, truncated) = run_parser(move || {
+        let document = parse_html(&text)?;
+        // One record past the caller's limit is the truncation probe: it tells
+        // the report whether the page held more than was asked for.
+        let (mut records, clipped) =
+            bounded_records_with_text_limit(&final_url, &document, limit + 1, text_chars);
+        let truncated = clipped || records.len() > limit;
+        records.truncate(limit);
+        Ok::<_, String>((final_url, records, truncated))
+    })
+    .await??;
     Ok(ExtractReport {
-        url: final_url,
+        url,
         records,
         truncated,
         elapsed_ms: started.elapsed().as_millis() as u64,
@@ -613,7 +834,12 @@ mod tests {
              filesystem paths with semantics appropriate for different operating \
              systems.</p></main></body></html>",
         );
-        let records = document_record("https://example.test/", &html);
+        let records = document_record(
+            "https://example.test/",
+            &html,
+            &ExtractionBudget::new(),
+            MAX_FIELD_CHARS,
+        );
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].source, "document");
         assert_eq!(
@@ -632,7 +858,10 @@ mod tests {
     #[test]
     fn a_page_without_text_or_title_yields_no_record() {
         let html = Html::parse_document("<html><body><nav></nav></body></html>");
-        assert!(document_record("https://example.test/", &html).is_empty());
+        let budget = ExtractionBudget::new();
+        assert!(
+            document_record("https://example.test/", &html, &budget, MAX_FIELD_CHARS).is_empty()
+        );
     }
 
     #[test]
@@ -832,7 +1061,7 @@ mod tests {
               {"@type":"Article","@id":"#b","name":"Second"}
             ]}</script></body></html>"##,
         );
-        let records = jsonld_records(&html);
+        let records = jsonld_records(&html, MAX_RECORDS, &ExtractionBudget::new());
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].id.as_deref(), Some("#a"));
         assert_eq!(
@@ -851,7 +1080,7 @@ mod tests {
         let html = Html::parse_document(
             r#"<script type="application/ld+json">{"name":"Solo","price":"3"}</script>"#,
         );
-        let records = jsonld_records(&html);
+        let records = jsonld_records(&html, MAX_RECORDS, &ExtractionBudget::new());
         assert_eq!(records.len(), 1);
         assert_eq!(
             records[0].fields.get("price").map(String::as_str),
@@ -860,11 +1089,35 @@ mod tests {
     }
 
     #[test]
+    fn invalid_jsonld_is_reported_with_its_script_path() {
+        let error = serde_json::from_str::<serde_json::Value>("{not json}").unwrap_err();
+        let report = jsonld_parse_error(3, &error);
+        assert!(
+            report.starts_with("script[3]: invalid JSON-LD ("),
+            "{report}"
+        );
+        assert!(report.ends_with(')'), "{report}");
+    }
+
+    #[test]
+    fn the_document_fallback_honors_a_caller_text_limit() {
+        let html = Html::parse_document(
+            "<html><body><main><p>abcdefghijklmnopqrstuvwxyz</p></main></body></html>",
+        );
+        let records = records_from_document_with_text_limit("https://example.test/", &html, 1, 10);
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].fields.get("text").map(String::as_str),
+            Some("abcdefghij…")
+        );
+    }
+
+    #[test]
     fn broken_jsonld_is_skipped_rather_than_failing_the_page() {
         let html = Html::parse_document(
             r#"<script type="application/ld+json">{not json}</script><script type="application/ld+json">{"name":"ok"}</script>"#,
         );
-        let records = jsonld_records(&html);
+        let records = jsonld_records(&html, MAX_RECORDS, &ExtractionBudget::new());
         assert_eq!(records.len(), 1);
         assert_eq!(
             records[0].fields.get("name").map(String::as_str),
@@ -877,7 +1130,7 @@ mod tests {
         let html = Html::parse_document(
             "<dl><dt>Port</dt><dd>29483</dd><dt>Bind</dt><dd>127.0.0.1</dd></dl>",
         );
-        let records = definition_records(&html);
+        let records = definition_records(&html, MAX_RECORDS, &ExtractionBudget::new());
         assert_eq!(records.len(), 1);
         assert_eq!(
             records[0].fields.get("Port").map(String::as_str),
@@ -894,7 +1147,7 @@ mod tests {
         let html = Html::parse_document(
             "<table><tr><th>Name</th><th>Default</th></tr>             <tr><td>--port</td><td>29483</td></tr>             <tr><td>--bind</td><td>127.0.0.1</td></tr></table>",
         );
-        let records = table_records(&html, MAX_RECORDS);
+        let records = table_records(&html, MAX_RECORDS, &ExtractionBudget::new());
         assert_eq!(records.len(), 2);
         assert_eq!(
             records[0].fields.get("Name").map(String::as_str),
@@ -908,17 +1161,65 @@ mod tests {
     }
 
     #[test]
+    fn discarded_text_and_columns_are_reported() {
+        let clipped = |html: &str| {
+            let document = Html::parse_document(html);
+            bounded_records("https://example.test/", &document, 10).1
+        };
+        let table = |names: usize, cells: usize| {
+            let names: String = (0..names).map(|i| format!("<th>h{i}")).collect();
+            format!("<table><tr>{names}<tr>{}</table>", "<td>v".repeat(cells))
+        };
+        let list = |term: usize, value: usize| {
+            let (term, value) = ("t".repeat(term), "v".repeat(value));
+            format!("<dl><dt>{term}<dd>{value}</dl>")
+        };
+        let json = |id: usize, name: usize| {
+            let (id, name) = ("i".repeat(id), "é".repeat(name));
+            format!(
+                r#"<script type="application/ld+json">{{"@id":"{id}","name":"{name}"}}</script>"#
+            )
+        };
+        let prose = |title: usize, text: usize| {
+            let (title, text) = ("t".repeat(title), "x".repeat(text));
+            format!("<title>{title}</title><main><p>{text}</p></main>")
+        };
+        for (exact, over) in [
+            (list(MAX_KEY_CHARS, 1), list(MAX_KEY_CHARS + 1, 1)),
+            (list(1, MAX_FIELD_CHARS), list(1, MAX_FIELD_CHARS + 1)),
+            (json(1, MAX_FIELD_CHARS), json(1, MAX_FIELD_CHARS + 1)),
+            (json(MAX_FIELD_CHARS, 1), json(MAX_FIELD_CHARS + 1, 1)),
+            (prose(1, MAX_FIELD_CHARS), prose(1, MAX_FIELD_CHARS + 1)),
+            (prose(MAX_FIELD_CHARS, 1), prose(MAX_FIELD_CHARS + 1, 1)),
+            (table(MAX_RECORD_FIELDS, 2), table(MAX_RECORD_FIELDS + 1, 2)),
+            (table(2, 2), table(2, 3)),
+        ] {
+            assert!(!clipped(&exact), "{}", &exact[..exact.len().min(80)]);
+            assert!(clipped(&over), "{}", &over[..over.len().min(80)]);
+        }
+        // Whitespace past the limit and empty spare cells lose nothing.
+        let padded = list(1, MAX_FIELD_CHARS).replace("</dl>", "  \n </dl>");
+        assert!(!clipped(&padded));
+        assert!(!clipped("<table><tr><th>a<th>b<tr><td>1<td>2<td> </table>"));
+        // A layout table is not a record source, so it is not a cut one.
+        let layout = format!("<table><tr><td>{}</table><p>x", "w ".repeat(MAX_KEY_CHARS));
+        assert!(!clipped(&layout));
+    }
+
+    #[test]
     fn a_single_column_table_is_not_mistaken_for_records() {
         let html =
             Html::parse_document("<table><tr><th>Only</th></tr><tr><td>one</td></tr></table>");
-        assert!(table_records(&html, MAX_RECORDS).is_empty());
+        assert!(table_records(&html, MAX_RECORDS, &ExtractionBudget::new()).is_empty());
     }
 
     #[test]
     fn scalars_are_flattened_with_their_paths() {
         let value = serde_json::json!({"a": {"b": [1, "two", null]}, "c": true});
-        let mut fields = std::collections::BTreeMap::new();
-        flatten(&value, "", &mut fields);
+        let budget = ExtractionBudget::new();
+        let mut fields = Fields::new(&budget);
+        fields.flatten(&value, &mut String::new(), 0);
+        let fields = fields.values;
         assert_eq!(fields.get("a.b[0]").map(String::as_str), Some("1"));
         assert_eq!(fields.get("a.b[1]").map(String::as_str), Some("two"));
         assert_eq!(fields.get("c").map(String::as_str), Some("true"));

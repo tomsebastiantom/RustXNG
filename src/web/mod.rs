@@ -6,7 +6,6 @@
 
 pub mod crawl_api;
 pub mod extract_api;
-pub mod favicons;
 pub mod feeds;
 pub mod handlers;
 pub mod image_proxy;
@@ -18,14 +17,19 @@ pub mod scrape_api;
 #[cfg(test)]
 mod ssrf_tests;
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use askama::Template;
 use axum::Router;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::body::Bytes;
+use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use serde::Serialize;
+use tokio::sync::{oneshot, watch};
 
 use crate::aggregator::Searcher;
 use crate::results::SearchResult;
@@ -39,6 +43,8 @@ pub struct AppState {
     pub base_url: Option<String>,
     /// Bot detection / rate limiter (\`server.limiter\`).
     pub limiter: Arc<limiter::Limiter>,
+    /// Turns true when the server starts to stop, so open streams can finish.
+    pub shutdown: watch::Receiver<bool>,
 }
 
 impl AppState {
@@ -49,7 +55,15 @@ impl AppState {
             searcher: Arc::new(searcher),
             base_url: None,
             limiter,
+            // Without a sender the signal never fires.
+            shutdown: watch::channel(false).1,
         }
+    }
+
+    /// Ends research and MCP streams once `shutdown` turns true.
+    pub fn with_shutdown(mut self, shutdown: watch::Receiver<bool>) -> Self {
+        self.shutdown = shutdown;
+        self
     }
 
     pub fn settings(&self) -> &Settings {
@@ -57,9 +71,10 @@ impl AppState {
     }
 
     pub fn base_url(&self) -> String {
-        self.base_url
-            .clone()
-            .unwrap_or_else(|| self.settings().base_url())
+        match &self.base_url {
+            Some(base) => base.trim_end_matches('/').to_string(),
+            None => self.settings().base_url(),
+        }
     }
 }
 
@@ -70,10 +85,101 @@ impl AppState {
 /// oversized upload would be buffered before it is rejected.
 const MAX_REQUEST_BODY: usize = 64 * 1024;
 
+/// Total time a request body may take to arrive.
+///
+/// Slow request bodies otherwise keep a connection slot open indefinitely.
+/// The deadline applies only while the body is read, never to a response stream.
+pub const REQUEST_BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+const BODY_TIMEOUT_MESSAGE: &str = "request body read timed out";
+
+/// A request body that reports its deadline and then stays pending.
+///
+/// The handler is dropped instead of seeing a read error, so it can neither
+/// answer nor count a status for a request that ends in a 408.
+struct BodyReadTimeoutStream {
+    inner: axum::body::BodyDataStream,
+    sleep: Pin<Box<tokio::time::Sleep>>,
+    expired: Option<oneshot::Sender<()>>,
+}
+
+impl BodyReadTimeoutStream {
+    fn new(body: axum::body::Body, timeout: Duration, expired: oneshot::Sender<()>) -> Self {
+        Self {
+            inner: body.into_data_stream(),
+            sleep: Box::pin(tokio::time::sleep(timeout.max(Duration::from_millis(1)))),
+            expired: Some(expired),
+        }
+    }
+}
+
+impl futures::Stream for BodyReadTimeoutStream {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.as_mut().get_mut();
+        if this.expired.is_none() {
+            return Poll::Pending;
+        }
+        if this.sleep.as_mut().poll(context).is_ready() {
+            if let Some(expired) = this.expired.take() {
+                let _ = expired.send(());
+            }
+            return Poll::Pending;
+        }
+        futures::Stream::poll_next(Pin::new(&mut this.inner), context)
+    }
+}
+
+/// Runs the handler; `None` when the request body missed its deadline.
+async fn run_with_body_read_deadline(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+    timeout: Duration,
+) -> Option<Response> {
+    use axum::body::HttpBody as _;
+
+    if request.body().is_end_stream() {
+        return Some(next.run(request).await);
+    }
+    let (expired, expiry) = oneshot::channel();
+    let request = request.map(|body| {
+        axum::body::Body::from_stream(BodyReadTimeoutStream::new(body, timeout, expired))
+    });
+    tokio::select! {
+        biased;
+        response = next.run(request) => Some(response),
+        // A body dropped in time closes the channel, which disables this branch.
+        Ok(()) = expiry => None,
+    }
+}
+
 /// The router of the instance.
 pub fn router(state: AppState) -> Router {
+    router_with_body_read_timeout(state, REQUEST_BODY_READ_TIMEOUT)
+}
+
+/// The router with an explicit request-body deadline, for tests and embedded use.
+pub fn router_with_body_read_timeout(state: AppState, body_read_timeout: Duration) -> Router {
     let mcp = if state.searcher.settings.mcp.http {
-        Some(mcp_http::router(state.clone()))
+        let metrics = state.searcher.metrics.clone();
+        Some(
+            mcp_http::router(state.clone()).layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let metrics = metrics.clone();
+                    async move {
+                        let response =
+                            run_with_body_read_deadline(request, next, body_read_timeout).await;
+                        response.unwrap_or_else(|| {
+                            // The dropped MCP handler counted nothing.
+                            let status = StatusCode::REQUEST_TIMEOUT;
+                            metrics.record_status(status.as_u16());
+                            validation_error(status, BODY_TIMEOUT_MESSAGE)
+                        })
+                    }
+                },
+            )),
+        )
     } else {
         None
     };
@@ -93,7 +199,6 @@ pub fn router(state: AppState) -> Router {
         .route("/stats/errors", get(handlers::stats_errors))
         .route("/metrics", get(handlers::metrics))
         .route("/image_proxy", get(image_proxy::handler))
-        .route("/favicon_proxy", get(favicons::handler))
         .route(
             "/research",
             get(handlers::research).post(research_api::research_post),
@@ -119,6 +224,14 @@ pub fn router(state: AppState) -> Router {
             get(handlers::wordmark_light),
         )
         .fallback(handlers::not_found)
+        .layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                let response = run_with_body_read_deadline(request, next, body_read_timeout).await;
+                response.unwrap_or_else(|| {
+                    (StatusCode::REQUEST_TIMEOUT, BODY_TIMEOUT_MESSAGE).into_response()
+                })
+            },
+        ))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY))
         // Extractor rejections (body too large, malformed query) are rendered
         // by axum as plain text before a handler runs; a JSON caller should
@@ -139,11 +252,29 @@ pub fn router(state: AppState) -> Router {
         }))
         .with_state(state);
     // The MCP endpoint carries its own body limit and session state, so it is
-    // merged after the shared layers instead of inheriting them.
+    // merged after the shared layers; only the request-body deadline is shared.
     match mcp {
         Some(mcp) => router.merge(mcp),
         None => router,
     }
+}
+
+/// Whether the `Accept` header names JSON with a non-zero quality.
+fn accepts_json(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|item| {
+            let mut parts = item.split(';').map(str::trim);
+            parts
+                .next()
+                .is_some_and(|range| range.eq_ignore_ascii_case("application/json"))
+                && !parts
+                    .filter_map(|part| part.strip_prefix("q="))
+                    .any(|quality| quality.parse() == Ok(0.0_f32))
+        })
 }
 
 /// Rewrite axum own rejections in the format the caller asked for.
@@ -151,25 +282,34 @@ async fn format_extractor_errors(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    use axum::response::IntoResponse as _;
     // JSON callers get JSON errors: an explicit `format=json`, or a route
     // that only ever answers JSON (`/scrape`'s POST body parses a JSON
     // payload, so its rejections must not fall back to plain text).
     let wants_json =
         url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
             .any(|(name, value)| name == "format" && value == "json")
+            || accepts_json(request.headers())
             || matches!(
                 request.uri().path(),
-                "/scrape" | "/crawl" | "/map" | "/extract" | "/research"
+                "/scrape" | "/crawl" | "/map" | "/extract" | "/research" | "/autocompleter"
             );
     let response = next.run(request).await;
     if !wants_json {
         return response;
     }
     let status = response.status();
+    // The router answers a wrong method with an empty body and no media type.
+    if status == StatusCode::METHOD_NOT_ALLOWED {
+        let mut rejection = validation_error(status, "method not allowed");
+        if let Some(allow) = response.headers().get(header::ALLOW) {
+            rejection.headers_mut().insert(header::ALLOW, allow.clone());
+        }
+        return rejection;
+    }
     if !matches!(
         status,
         axum::http::StatusCode::BAD_REQUEST
+            | axum::http::StatusCode::REQUEST_TIMEOUT
             | axum::http::StatusCode::PAYLOAD_TOO_LARGE
             | axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE
             | axum::http::StatusCode::UNPROCESSABLE_ENTITY
@@ -190,8 +330,11 @@ async fn format_extractor_errors(
         .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
         .filter(|text| !text.is_empty())
         .unwrap_or_else(|| format!("request rejected with {status}"));
-    // These rejections are always the caller's malformed input — the same
-    // envelope shape the handler-level errors answer.
+    validation_error(status, &message)
+}
+
+/// The envelope handler-level errors answer, for faults in the request itself.
+fn validation_error(status: StatusCode, message: &str) -> Response {
     (
         status,
         axum::Json(serde_json::json!({
@@ -215,18 +358,6 @@ pub fn render<T: Template>(template: T) -> Response {
                 .into_response()
         }
     }
-}
-
-/// Append `Set-Cookie` headers to a response.
-pub fn with_cookies(mut response: Response, cookies: &[(String, String)]) -> Response {
-    for (name, value) in cookies {
-        if let Ok(header) =
-            HeaderValue::from_str(&format!("{name}={value}; Path=/; Max-Age=31536000"))
-        {
-            response.headers_mut().append(header::SET_COOKIE, header);
-        }
-    }
-    response
 }
 
 /// An engine as shown in the UI and the `/config` endpoint.
@@ -314,9 +445,13 @@ pub struct IndexTemplate {
     pub instance_name: String,
     pub version: String,
     pub query: String,
+    /// Source mode the request named; empty when it named none.
+    pub mode: String,
     pub categories: Vec<CategoryView>,
     pub engines: Vec<EngineView>,
     pub method: String,
+    /// Validated per-request theme pin; empty lets the cookie script decide.
+    pub theme: String,
     pub autocomplete: String,
     pub autocomplete_min: usize,
     pub error: String,
@@ -370,6 +505,8 @@ pub struct ResultsTemplate {
     pub instance_name: String,
     pub version: String,
     pub query: String,
+    /// Source mode the request named; empty when it named none.
+    pub mode: String,
     pub results: Vec<ResultView>,
     pub answers: Vec<String>,
     pub corrections: Vec<String>,
@@ -397,6 +534,8 @@ pub struct ResultsTemplate {
     pub categories: Vec<CategoryView>,
     pub engines: Vec<EngineView>,
     pub method: String,
+    /// Validated per-request theme pin; empty lets the cookie script decide.
+    pub theme: String,
     pub autocomplete: String,
     pub autocomplete_min: usize,
     pub time_range: String,

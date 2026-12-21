@@ -143,10 +143,6 @@ fn canonical_abs_url(id: &str) -> String {
     format!("https://arxiv.org/abs/{paper}")
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 #[derive(Default)]
 struct AtomEntry {
     title: String,
@@ -177,7 +173,9 @@ enum Field {
 /// an error; a valid feed without entries yields an empty list.
 fn parse_atom(body: &str) -> Result<Vec<AtomEntry>, EngineError> {
     let mut reader = Reader::from_str(body);
-    reader.config_mut().trim_text(true);
+    // A reference splits its field into several events, so trimming them one by
+    // one would drop the spaces around it.
+    reader.config_mut().trim_text(false);
     let mut buffer = Vec::new();
     let mut entries = Vec::new();
     let mut entry: Option<AtomEntry> = None;
@@ -223,10 +221,17 @@ fn parse_atom(body: &str) -> Result<Vec<AtomEntry>, EngineError> {
             }
             Event::Text(text) => {
                 if field.is_some() {
-                    {
-                        let value = text.xml_content(quick_xml::XmlVersion::Explicit1_0);
-                        captured.push_str(&value);
-                    }
+                    captured.push_str(&text.xml_content(quick_xml::XmlVersion::Explicit1_0));
+                }
+            }
+            Event::CData(data) => {
+                if field.is_some() {
+                    captured.push_str(&data.into_inner());
+                }
+            }
+            Event::GeneralRef(reference) => {
+                if field.is_some() {
+                    captured.push_str(&resolve_reference(&reference));
                 }
             }
             Event::End(end) => {
@@ -235,7 +240,7 @@ fn parse_atom(body: &str) -> Result<Vec<AtomEntry>, EngineError> {
                         entries.push(entry);
                     }
                 } else if let (Some(entry), Some(field)) = (entry.as_mut(), field) {
-                    let value = std::mem::take(&mut captured);
+                    let value = captured.trim().to_string();
                     match field {
                         Field::Title => entry.title = value,
                         Field::Id => entry.id = value,

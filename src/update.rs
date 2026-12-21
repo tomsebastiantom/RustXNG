@@ -7,6 +7,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::fetch::is_fetchable;
+use crate::network::{CappedReadError, read_capped_body};
 
 const API: &str = "https://api.github.com/repos/RustXNG/RustXNG/releases/latest";
 const DOWNLOAD_PREFIX: &str = "https://github.com/RustXNG/RustXNG/releases/download/";
@@ -56,14 +57,12 @@ async fn download(client: &reqwest::Client, url: &str, limit: usize) -> Result<V
         .map_err(|e| e.to_string())?
         .error_for_status()
         .map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
-        if bytes.len().saturating_add(chunk.len()) > limit {
-            return Err("update download exceeds size limit".into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+    read_capped_body(&mut response, limit)
+        .await
+        .map_err(|error| match error {
+            CappedReadError::Transport(error) => error.to_string(),
+            CappedReadError::TooLarge => "update download exceeds size limit".to_string(),
+        })
 }
 
 fn verify(bytes: &[u8], checksum: &str, name: &str) -> Result<(), String> {
@@ -75,10 +74,7 @@ fn verify(bytes: &[u8], checksum: &str, name: &str) -> Result<(), String> {
     {
         return Err("invalid release checksum sidecar".into());
     }
-    let actual: String = Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let actual = crate::engine::util::hex_encode(&Sha256::digest(bytes));
     if !actual.eq_ignore_ascii_case(parts[0]) {
         return Err("SHA-256 mismatch; executable was not changed".into());
     }

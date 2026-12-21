@@ -61,10 +61,6 @@ impl Yacy {
     }
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 /// Upstream parses pubDate with dateutil and serialises ISO 8601.
 fn iso_date(value: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(value.trim())

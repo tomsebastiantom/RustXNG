@@ -50,15 +50,24 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     outer.finalize().into()
 }
 
-/// Hex encoded HMAC-SHA256 signature of a URL.
-pub fn signature(secret: &str, url: &str) -> String {
-    let digest = hmac_sha256(secret.as_bytes(), url.as_bytes());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+pub(super) fn purpose_key(secret: &str, purpose: &[u8]) -> [u8; 32] {
+    let mut key = Sha256::new();
+    key.update(secret.as_bytes());
+    key.update(purpose);
+    key.finalize().into()
 }
 
-/// Constant time comparison of a URL signature.
-pub fn is_valid(secret: &str, url: &str, candidate: &str) -> bool {
-    let expected = signature(secret, url);
+pub(super) fn sign_for(secret: &str, purpose: &[u8], url: &str) -> String {
+    let digest = hmac_sha256(&purpose_key(secret, purpose), url.as_bytes());
+    crate::engine::util::hex_encode(&digest)
+}
+
+/// Signs an image proxy URL.
+pub fn signature(secret: &str, url: &str) -> String {
+    sign_for(secret, b"image_proxy", url)
+}
+
+pub(super) fn valid_signature(expected: &str, candidate: &str) -> bool {
     if expected.len() != candidate.len() {
         return false;
     }
@@ -67,6 +76,11 @@ pub fn is_valid(secret: &str, url: &str, candidate: &str) -> bool {
         .zip(candidate.bytes())
         .fold(0u8, |acc, (a, b)| acc | (a ^ b))
         == 0
+}
+
+/// Verifies an image proxy signature.
+pub fn is_valid(secret: &str, url: &str, candidate: &str) -> bool {
+    valid_signature(&signature(secret, url), candidate)
 }
 
 /// The signed proxy URL of an image, used by the templates.
@@ -137,7 +151,11 @@ pub async fn handler(
     let Some(content_type) = image_content_type(response.header("content-type")) else {
         return (StatusCode::BAD_GATEWAY, "upstream did not return an image").into_response();
     };
-    image_response(content_type, "max-age=86400".to_string(), response.body)
+    image_response(
+        content_type,
+        "max-age=86400".to_string(),
+        response.into_body_vec(),
+    )
 }
 
 /// Content-Security-Policy for proxied third-party images.  An `<img>` ignores

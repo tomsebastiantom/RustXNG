@@ -16,6 +16,8 @@ use reqwest::header::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::network::{CappedReadError, read_capped_body};
+
 /// Default cap on one decoded response body, or on one whole event stream.
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 /// Cap on one server-sent event, including its unfinished line.
@@ -56,6 +58,24 @@ pub enum ClientError {
 /// A `true`/`false` flag as the `1`/`0` spelling the API's flag params use.
 fn flag(value: bool) -> &'static str {
     if value { "1" } else { "0" }
+}
+
+/// Whether a `Content-Type` value names JSON, ignoring case and parameters.
+fn is_json_media_type(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().unwrap_or_default();
+    let essence = essence.trim().to_ascii_lowercase();
+    essence
+        .strip_prefix("application/")
+        .is_some_and(|subtype| subtype == "json" || subtype.ends_with("+json"))
+}
+
+/// The response's `Content-Type`, empty when absent or unreadable.
+fn content_type(response: &reqwest::Response) -> &str {
+    response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
 }
 
 /// Async client for one RustXNG base URL, optionally behind a path prefix.
@@ -254,14 +274,27 @@ impl RustXngClient {
     /// Reads a body, giving up once it exceeds the configured cap.
     async fn read_body(&self, mut response: reqwest::Response) -> Result<Vec<u8>, ClientError> {
         let limit = self.max_response_bytes;
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if chunk.len() > limit - body.len() {
-                return Err(ClientError::ResponseTooLarge { limit });
-            }
-            body.extend_from_slice(&chunk);
+        read_capped_body(&mut response, limit)
+            .await
+            .map_err(|error| match error {
+                CappedReadError::Transport(error) => ClientError::Http(error),
+                CappedReadError::TooLarge => ClientError::ResponseTooLarge { limit },
+            })
+    }
+
+    /// Reads and parses a body that must declare a JSON media type.
+    async fn read_json<T: serde::de::DeserializeOwned>(
+        &self,
+        response: reqwest::Response,
+    ) -> Result<T, ClientError> {
+        let content_type = content_type(&response);
+        if !is_json_media_type(content_type) {
+            // Reuses `Decode`: a new variant would break exhaustive matches.
+            return Err(ClientError::Decode(serde::de::Error::custom(format!(
+                "unexpected response media type {content_type:?}"
+            ))));
         }
-        Ok(body)
+        Ok(serde_json::from_slice(&self.read_body(response).await?)?)
     }
 
     /// Decodes a success body as JSON.
@@ -272,7 +305,7 @@ impl RustXngClient {
         if !response.status().is_success() {
             return Err(Self::api_error(response).await);
         }
-        Ok(serde_json::from_slice(&self.read_body(response).await?)?)
+        self.read_json(response).await
     }
 
     /// `GET /healthz`: whether the process answers "OK".
@@ -291,16 +324,26 @@ impl RustXngClient {
         let response = self.request(Method::GET, "readyz").send().await?;
         let status = response.status();
         if status.is_success() || status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-            return Ok(serde_json::from_slice(&self.read_body(response).await?)?);
+            return self.read_json(response).await;
         }
         Err(Self::api_error(response).await)
     }
 
     /// `GET /search?format=json` with the query's parameters.
     pub async fn search(&self, query: &SearchQuery) -> Result<SearchApiResponse, ClientError> {
+        self.search_with_overrides(query, &SearchOverrides::default())
+            .await
+    }
+
+    /// Searches with per-request engine and plugin preferences.
+    pub async fn search_with_overrides(
+        &self,
+        query: &SearchQuery,
+        overrides: &SearchOverrides,
+    ) -> Result<SearchApiResponse, ClientError> {
         let response = self
             .request(Method::GET, "search")
-            .query(&query.pairs())
+            .query(&query.pairs(overrides))
             .send()
             .await?;
         self.decode(response).await
@@ -388,19 +431,23 @@ impl RustXngClient {
         mut on_event: impl FnMut(ResearchStreamEvent),
     ) -> Result<(), ClientError> {
         let mut response = self.research_send(query, true).await?;
-        let content_type = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if !content_type.contains("text/event-stream") {
-            let body = self.read_body(response).await?;
-            on_event(ResearchStreamEvent {
-                event: "done".to_string(),
-                data: String::from_utf8_lossy(&body).into_owned(),
-            });
-            return Ok(());
+        let content_type = content_type(&response).to_ascii_lowercase();
+        match content_type.split(';').next().unwrap_or_default().trim() {
+            essence if is_json_media_type(essence) => {
+                let body = self.read_body(response).await?;
+                let _: serde_json::Value = serde_json::from_slice(&body)?;
+                on_event(ResearchStreamEvent {
+                    event: "done".to_string(),
+                    data: String::from_utf8_lossy(&body).into_owned(),
+                });
+                return Ok(());
+            }
+            "text/event-stream" => {}
+            _ => {
+                return Err(ClientError::Stream(format!(
+                    "unexpected response media type {content_type:?}"
+                )));
+            }
         }
         let limit = self.max_response_bytes;
         let mut received = 0usize;
@@ -438,6 +485,12 @@ impl RustXngClient {
             }
             if let Some(max_sources) = query.max_sources {
                 pairs.push(("max_sources".to_string(), max_sources.to_string()));
+            }
+            if let Some(include_evidence) = query.include_evidence {
+                pairs.push((
+                    "include_evidence".to_string(),
+                    flag(include_evidence).to_string(),
+                ));
             }
             if stream {
                 pairs.push(("stream".to_string(), "1".to_string()));
@@ -588,6 +641,33 @@ pub struct ReadyStatus {
     pub local_index: bool,
     #[serde(default)]
     pub reasons: Vec<String>,
+    /// `None` when the server predates the field.
+    #[serde(default)]
+    pub settings_schema_version: Option<u32>,
+    /// Configured sources that are broken; empty when the server omits it.
+    #[serde(default)]
+    pub degraded: Vec<String>,
+    /// Per-engine availability; empty when the server predates the field.
+    #[serde(default)]
+    pub engine_status: Vec<EngineReadyStatus>,
+    /// Fields a newer server adds.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// One engine's availability in `GET /readyz`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct EngineReadyStatus {
+    pub engine: String,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub suspended: bool,
+    #[serde(default)]
+    pub resting: bool,
+    /// `closed`, `open` or `half_open`.
+    #[serde(default)]
+    pub circuit: String,
     /// Fields a newer server adds.
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -629,10 +709,41 @@ pub struct SearchQuery {
     /// Fetches and returns the page text of the top results.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_raw_content: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_results: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_domains: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_domains: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_engines: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_limit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_language: Option<String>,
+}
+
+/// Overrides engine and plugin preferences for a single search.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SearchOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled_engines: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_engines: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled_plugins: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_plugins: Option<Vec<String>>,
 }
 
 impl SearchQuery {
-    fn pairs(&self) -> Vec<(String, String)> {
+    fn pairs(&self, overrides: &SearchOverrides) -> Vec<(String, String)> {
         let mut pairs = vec![
             ("q".to_string(), self.q.clone()),
             ("format".to_string(), "json".to_string()),
@@ -640,8 +751,16 @@ impl SearchQuery {
         if let Some(categories) = &self.categories {
             pairs.push(("categories".to_string(), categories.join(",")));
         }
-        if let Some(engines) = &self.engines {
-            pairs.push(("engines".to_string(), engines.join(",")));
+        for (key, values) in [
+            ("engines", &self.engines),
+            ("enabled_engines", &overrides.enabled_engines),
+            ("disabled_engines", &overrides.disabled_engines),
+            ("enabled_plugins", &overrides.enabled_plugins),
+            ("disabled_plugins", &overrides.disabled_plugins),
+        ] {
+            if let Some(values) = values {
+                pairs.push((key.to_string(), values.join(",")));
+            }
         }
         if let Some(language) = &self.language {
             pairs.push(("language".to_string(), language.clone()));
@@ -679,6 +798,36 @@ impl SearchQuery {
                 flag(include_raw_content).to_string(),
             ));
         }
+        if let Some(strict_engines) = self.strict_engines {
+            pairs.push((
+                "strict_engines".to_string(),
+                flag(strict_engines).to_string(),
+            ));
+        }
+        if let Some(full) = self.full {
+            pairs.push(("full".to_string(), flag(full).to_string()));
+        }
+        if let Some(strategy) = &self.strategy {
+            pairs.push(("strategy".to_string(), strategy.clone()));
+        }
+        if let Some(locale) = &self.locale {
+            pairs.push(("locale".to_string(), locale.clone()));
+        }
+        if let Some(accept_language) = &self.accept_language {
+            pairs.push(("accept_language".to_string(), accept_language.clone()));
+        }
+        if let Some(include_domains) = &self.include_domains {
+            pairs.push(("include_domains".to_string(), include_domains.join(",")));
+        }
+        if let Some(exclude_domains) = &self.exclude_domains {
+            pairs.push(("exclude_domains".to_string(), exclude_domains.join(",")));
+        }
+        if let Some(max_results) = self.max_results {
+            pairs.push(("max_results".to_string(), max_results.to_string()));
+        }
+        if let Some(timeout_limit) = self.timeout_limit {
+            pairs.push(("timeout_limit".to_string(), timeout_limit.to_string()));
+        }
         pairs
     }
 }
@@ -710,6 +859,8 @@ pub struct SearchApiResponse {
     /// Present when the query asked for `explain=1`.
     #[serde(default)]
     pub query_understanding: Option<QueryUnderstanding>,
+    #[serde(default)]
+    pub truncated_by_budget: bool,
     /// Fields a newer server adds.
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -885,6 +1036,14 @@ pub struct ScrapeQuery {
     pub if_modified_since: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub if_none_match: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_overlap: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokenizer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<usize>,
 }
 
 impl ScrapeQuery {
@@ -911,6 +1070,18 @@ impl ScrapeQuery {
         if let Some(if_none_match) = &self.if_none_match {
             pairs.push(("if_none_match".to_string(), if_none_match.clone()));
         }
+        if let Some(tokenizer) = &self.tokenizer {
+            pairs.push(("tokenizer".to_string(), tokenizer.clone()));
+        }
+        if let Some(chunk_tokens) = self.chunk_tokens {
+            pairs.push(("chunk_tokens".to_string(), chunk_tokens.to_string()));
+        }
+        if let Some(chunk_overlap) = self.chunk_overlap {
+            pairs.push(("chunk_overlap".to_string(), chunk_overlap.to_string()));
+        }
+        if let Some(max_tokens) = self.max_tokens {
+            pairs.push(("max_tokens".to_string(), max_tokens.to_string()));
+        }
         pairs
     }
 }
@@ -934,6 +1105,14 @@ pub struct ScrapeBatchRequest {
     pub if_modified_since: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub if_none_match: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_overlap: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokenizer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<usize>,
 }
 
 /// `POST /scrape` answer: one entry per requested URL, in request order.
@@ -943,6 +1122,8 @@ pub struct ScrapeBatchResponse {
     pub results: Vec<ScrapeApiResult>,
     #[serde(default)]
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub truncated_by_budget: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -1011,6 +1192,8 @@ pub struct ScrapeApiResult {
     pub raw: Option<String>,
     #[serde(default)]
     pub fingerprint: Option<String>,
+    #[serde(default)]
+    pub truncated_by_budget: bool,
     /// Fields a newer server adds.
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -1041,6 +1224,12 @@ pub struct CrawlQuery {
     pub include_sitemap: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accept_language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_chunks: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokenizer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<usize>,
 }
 
 impl CrawlQuery {
@@ -1079,6 +1268,18 @@ impl CrawlQuery {
         if let Some(accept_language) = &self.accept_language {
             pairs.push(("accept_language".to_string(), accept_language.clone()));
         }
+        if let Some(include_chunks) = self.include_chunks {
+            pairs.push((
+                "include_chunks".to_string(),
+                flag(include_chunks).to_string(),
+            ));
+        }
+        if let Some(tokenizer) = &self.tokenizer {
+            pairs.push(("tokenizer".to_string(), tokenizer.clone()));
+        }
+        if let Some(max_tokens) = self.max_tokens {
+            pairs.push(("max_tokens".to_string(), max_tokens.to_string()));
+        }
         pairs
     }
 }
@@ -1096,6 +1297,8 @@ pub struct CrawlApiReport {
     pub elapsed_ms: u64,
     #[serde(default)]
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub truncated_by_budget: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -1174,6 +1377,8 @@ pub struct MapQuery {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_seed_links: Option<bool>,
 }
 
 impl MapQuery {
@@ -1181,6 +1386,12 @@ impl MapQuery {
         let mut pairs = vec![("url".to_string(), self.url.clone())];
         if let Some(limit) = self.limit {
             pairs.push(("limit".to_string(), limit.to_string()));
+        }
+        if let Some(include_seed_links) = self.include_seed_links {
+            pairs.push((
+                "include_seed_links".to_string(),
+                flag(include_seed_links).to_string(),
+            ));
         }
         pairs
     }
@@ -1302,6 +1513,8 @@ pub struct ResearchQuery {
     pub max_tokens: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokenizer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_evidence: Option<bool>,
 }
 
 impl ResearchQuery {
@@ -1340,6 +1553,16 @@ pub struct ResearchApiReport {
     pub llm_used: bool,
     #[serde(default)]
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub stop_reason: Option<String>,
+    #[serde(default)]
+    pub budget_usage: Option<crate::research::BudgetUsage>,
+    #[serde(default)]
+    pub evidence: Option<crate::evidence::EvidenceBundle>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -1357,4 +1580,26 @@ pub struct ResearchSourceApi {
     pub query: String,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_serializes_engine_and_plugin_overrides() {
+        let query = SearchQuery::default();
+        let overrides = SearchOverrides {
+            enabled_engines: Some(vec!["a".into(), "b".into()]),
+            disabled_engines: Some(vec!["c".into()]),
+            enabled_plugins: Some(vec!["d".into(), "e".into()]),
+            disabled_plugins: Some(vec!["f".into()]),
+        };
+        let pairs: BTreeMap<_, _> = query.pairs(&overrides).into_iter().collect();
+        assert_eq!(pairs["enabled_engines"], "a,b");
+        assert_eq!(pairs["disabled_engines"], "c");
+        assert_eq!(pairs["enabled_plugins"], "d,e");
+        assert_eq!(pairs["disabled_plugins"], "f");
+        assert_eq!(query.pairs(&SearchOverrides::default()).len(), 2);
+    }
 }

@@ -126,21 +126,21 @@ async fn get(state: AppState, uri: &str) -> (StatusCode, String) {
 }
 
 async fn assert_routes_block(target: &str, dns: Arc<Dns>, overrides: &[(String, SocketAddr)]) {
-    for path in ["/image_proxy", "/favicon_proxy"] {
-        let (state, _engine) = state(target, dns.clone(), overrides, true).await;
+    {
+        let (proxy_state, _engine) = state(target, dns.clone(), overrides, true).await;
         // A valid signature ensures this reaches destination validation.
-        let signature = image_proxy::signature(&state.settings().server.secret_key, target);
+        let signature = image_proxy::signature(&proxy_state.settings().server.secret_key, target);
         let uri = format!(
-            "{path}?url={}&h={signature}",
+            "/image_proxy?url={}&h={signature}",
             crate::engine::util::encode(target)
         );
-        let (status, _) = get(state, &uri).await;
+        let (status, _) = get(proxy_state, &uri).await;
         assert!(
             matches!(
                 status,
                 StatusCode::FORBIDDEN | StatusCode::BAD_GATEWAY | StatusCode::NOT_FOUND
             ),
-            "{path}: {status}"
+            "/image_proxy: {status}"
         );
     }
     // Raw pages and research must remain protected with image proxy disabled.

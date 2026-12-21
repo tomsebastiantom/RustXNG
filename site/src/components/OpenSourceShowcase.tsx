@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { type KeyboardEvent, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 
 export type SiteLang = 'ja' | 'en';
@@ -7,7 +7,7 @@ interface OpenSourceShowcaseProps {
   lang: SiteLang;
 }
 
-type StageId = 'search' | 'scrape' | 'mcp';
+type StageId = 'search' | 'scrape' | 'research' | 'mcp';
 type InstallId = 'cargo' | 'docker' | 'mcp';
 
 const TERMINAL_DEMOS: {
@@ -54,35 +54,67 @@ const TERMINAL_DEMOS: {
       'robots.txt と全リダイレクト先の公開 IP を検証し、本文 Markdown・リンク・SHA-256 を抽出します。',
     captionEn:
       'Verifies robots.txt and public IPs across redirects, returning clean Markdown, links, and SHA-256.',
-    command: `curl -sG http://127.0.0.1:29483/scrape --data-urlencode 'url=https://tokio.rs/tokio/tutorial' -d formats=markdown`,
-    output: `status: ok (50 ms) · robots.txt: allowed · ip: public
-sha256: 25ddf291c8f04a1e7b93c4128aa40ef2
+    command: `curl -sG http://127.0.0.1:29483/scrape \\
+  --data-urlencode 'url=https://tokio.rs/tokio/tutorial' \\
+  -d formats=markdown,links -d include_fingerprint=true`,
+    output: `{
+  "url": "https://tokio.rs/tokio/tutorial",
+  "status": "ok",
+  "elapsed_ms": 50,
+  "truncated": false,
+  "fetched_at": "2026-12-01T12:00:00Z",
+  "title": "Tutorial | Tokio",
+  "digest": "sha256:522671cf94be116857b19f7dd597ca143e14e14ad0b77f8c352480d636f1b60f",
+  "markdown": "# Tokio tutorial\\n\\nTokio is an asynchronous runtime for Rust.",
+  "links": ["https://tokio.rs/tokio/tutorial/spawning"],
+  "fingerprint": "18e03168ad0a065b"
+}`,
+  },
+  {
+    id: 'research',
+    tab: 'GET /research',
+    captionJa:
+      '検索とページ読解を段階的に実行し、引用と根拠を付けたレポートを SSE / NDJSON で逐次返します。',
+    captionEn:
+      'Runs staged searches and page reads, streaming an evidence-grounded report over SSE or NDJSON.',
+    command: `curl -sN -G http://127.0.0.1:29483/research \\
+  --data-urlencode 'q=tantivy bm25 scoring' -d depth=2 -d stream=true`,
+    output: `event: stage
+data: {"type":"stage","stage":1,"name":"plan","state":"completed"}
 
-# Hello Tokio
+event: query
+data: {"type":"query","stage":1,"query":"tantivy bm25 scoring"}
 
-Tokio is an asynchronous runtime for the Rust programming language.
-It provides the building blocks needed for writing networking applications.
+event: source
+data: {"type":"source","stage":1,"url":"https://docs.rs/tantivy/latest/tantivy/","title":"tantivy — Rust","fetched":true}
 
-    let handle = tokio::spawn(async move {
-        process(socket).await;
-    });`,
+event: evidence
+data: {"type":"evidence","sources":8,"independent_sources":6,"quotes":12,"conflicts":0}
+
+event: done
+data: {"type":"done","report":{"sources":[...8],"elapsed_ms":8412}}`,
   },
   {
     id: 'mcp',
     tab: 'rustxng mcp',
     captionJa:
-      '読み取り専用の search / read_page / scrape_page を stdio または HTTP（POST /mcp）で提供します。',
+      '読み取り専用の search / read_page / scrape_page / research を stdio または HTTP（POST /mcp）で提供します。',
     captionEn:
-      'Exposes read-only search, read_page, and scrape_page tools over stdio or Streamable HTTP (POST /mcp).',
+      'Exposes read-only search, read_page, scrape_page, and research tools over stdio or Streamable HTTP (POST /mcp).',
     command: `rustxng mcp --profile standard`,
     output: `mcp server ready (stdio · profile=standard · read-only)
-tools: search, read_page, scrape_page
+tools: search, read_page, scrape_page, research
 
--> call search { q: "tokio task spawn", max_results: 5 }
-<- 5 results (snippets <= 500 chars)
+-> call search { query: "tokio task spawn", limit: 5 }
+<- 5 results (snippets <= 500 chars) · offset 0
 
--> call read_page { url: "https://tokio.rs/tokio/tutorial/spawning", max_tokens: 4000 }
-<- 3 passages · tokens: 1,180 / 4,000 (cl100k_base) · next_offset: 4000`,
+-> call read_page { url: "https://tokio.rs/tokio/tutorial/spawning",
+                    query: "tokio task spawn", max_chars: 4000,
+                    tokenizer: "cl100k_base", max_payload_tokens: 4000 }
+<- 3 passages · 1,180 tokens / 4,000 · next_offset: 4000
+
+-> call research { query: "tokio task spawn cancellation safety", depth: 2, max_sources: 8 }
+<- report · 8 sources · grounded quotes · stop_reason: null`,
   },
 ];
 
@@ -105,6 +137,28 @@ rustxng --bind 127.0.0.1 --port 29483`,
     cmd: `rustxng mcp --profile standard`,
   },
 ];
+
+// Roving-focus keys for a horizontal tablist with automatic activation.
+function onTabKeyDown<T extends string>(
+  event: KeyboardEvent<HTMLButtonElement>,
+  ids: readonly T[],
+  current: T,
+  prefix: string,
+  select: (id: T) => void,
+) {
+  const index = ids.indexOf(current);
+  const target: Record<string, number> = {
+    ArrowLeft: (index - 1 + ids.length) % ids.length,
+    ArrowRight: (index + 1) % ids.length,
+    Home: 0,
+    End: ids.length - 1,
+  };
+  if (!(event.key in target)) return;
+  event.preventDefault();
+  const next = ids[target[event.key]];
+  select(next);
+  document.getElementById(`${prefix}-tab-${next}`)?.focus();
+}
 
 export function OpenSourceShowcase({ lang }: OpenSourceShowcaseProps) {
   const [stage, setStage] = useState<StageId>('search');
@@ -147,7 +201,11 @@ export function OpenSourceShowcase({ lang }: OpenSourceShowcaseProps) {
           {/* Unified terminal frame (no nested SaaS cards) */}
           <div className="os-panel mt-8 overflow-hidden rounded-xl">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b hairline bg-[var(--surface)] px-4 py-2.5">
-              <div className="flex items-center gap-1" role="tablist">
+              <div
+                className="flex items-center gap-1"
+                role="tablist"
+                aria-label={lang === 'ja' ? '動作例' : 'Examples'}
+              >
                 {TERMINAL_DEMOS.map((item) => {
                   const selected = item.id === stage;
                   return (
@@ -155,8 +213,20 @@ export function OpenSourceShowcase({ lang }: OpenSourceShowcaseProps) {
                       key={item.id}
                       type="button"
                       role="tab"
+                      id={`demo-tab-${item.id}`}
+                      aria-controls="demo-panel"
                       aria-selected={selected}
+                      tabIndex={selected ? 0 : -1}
                       onClick={() => setStage(item.id)}
+                      onKeyDown={(event) =>
+                        onTabKeyDown(
+                          event,
+                          TERMINAL_DEMOS.map((t) => t.id),
+                          item.id,
+                          'demo',
+                          setStage,
+                        )
+                      }
                       className="font-mono-tech cursor-pointer rounded-md px-3 py-1.5 text-[12px] transition-colors"
                       style={{
                         backgroundColor: selected
@@ -198,7 +268,13 @@ export function OpenSourceShowcase({ lang }: OpenSourceShowcaseProps) {
               </button>
             </div>
 
-            <div className="bg-[var(--bg)] p-5 sm:p-7">
+            <div
+              id="demo-panel"
+              role="tabpanel"
+              aria-labelledby={`demo-tab-${stage}`}
+              tabIndex={0}
+              className="bg-[var(--bg)] p-5 sm:p-7"
+            >
               <div className="font-mono-tech overflow-x-auto text-[12.5px] leading-[1.85]">
                 <div className="text-[var(--ink)]">
                   <span className="mr-2.5 select-none text-[var(--accent-bright)]">
@@ -231,12 +307,12 @@ export function OpenSourceShowcase({ lang }: OpenSourceShowcaseProps) {
             </div>
             <div>
               <h3 className="text-[15px] font-bold text-[var(--ink)]">
-                {lang === 'ja' ? '既定でローカル完結' : 'Local by default'}
+                {lang === 'ja' ? 'ループバック待受' : 'Loopback by default'}
               </h3>
               <p className="mt-2 mb-0 text-[13.5px] leading-[1.8] text-[var(--ink-secondary)]">
                 {lang === 'ja'
-                  ? '127.0.0.1 待受・テレメトリなし。公開 IP と robots.txt を検証。'
-                  : 'Loopback bind, zero telemetry, public-IP and robots.txt checks.'}
+                  ? '127.0.0.1 待受・テレメトリなし。公開 IP と robots.txt を検証。待受先の制限はオフライン検索ではありません。'
+                  : 'Loopback bind, zero telemetry, public-IP and robots.txt checks. A loopback bind is not offline search.'}
               </p>
             </div>
             <div>
@@ -245,8 +321,8 @@ export function OpenSourceShowcase({ lang }: OpenSourceShowcaseProps) {
               </h3>
               <p className="mt-2 mb-0 text-[13.5px] leading-[1.8] text-[var(--ink-secondary)]">
                 {lang === 'ja'
-                  ? 'ブラウザ検索 UI、HTTP API、読み取り専用 MCP を 1 プロセスで提供。'
-                  : 'Web UI, HTTP endpoints, and read-only MCP from one process.'}
+                  ? 'ブラウザ検索 UI、HTTP API、読み取り専用 MCP 4 ツールを 1 プロセスで提供。'
+                  : 'Web UI, HTTP endpoints, and four read-only MCP tools in one process.'}
               </p>
             </div>
           </div>
@@ -264,15 +340,19 @@ export function OpenSourceShowcase({ lang }: OpenSourceShowcaseProps) {
                     name: 'Standard',
                     flag: '既定',
                     flagEn: 'default',
-                    descJa: 'API キー不要の 35 公開 API・RSS・ローカル索引',
-                    descEn: '35 keyless APIs, RSS feeds, and local indexes',
+                    descJa:
+                      '厳選した外部提供元（API キー不要の 35 公開 API・RSS）と Wikipedia 補完を使い、ローカル索引も統合',
+                    descEn:
+                      'Curated external providers (35 keyless APIs and RSS feeds) with Wikipedia autocomplete, plus local indexes',
                   },
                   {
                     name: 'Clean',
                     flag: '--profile clean',
                     flagEn: '--profile clean',
-                    descJa: 'ローカル索引と Wikipedia のみ（外部通信なし）',
-                    descEn: 'Local crawl and Wikipedia indexes only',
+                    descJa:
+                      'オフライン検索：ローカルのクロール索引と Wikipedia ダンプ索引のみ',
+                    descEn:
+                      'Offline search: local crawl and Wikipedia-dump indexes only',
                   },
                   {
                     name: 'Full',
@@ -332,10 +412,22 @@ export function OpenSourceShowcase({ lang }: OpenSourceShowcaseProps) {
                       : 'JSON-LD and table extraction',
                   ],
                   [
+                    'GET · POST /research',
+                    lang === 'ja'
+                      ? '複数ソースの引用付きレポート（SSE / NDJSON）'
+                      : 'Cited multi-source report (SSE / NDJSON)',
+                  ],
+                  [
                     'POST /mcp',
                     lang === 'ja'
-                      ? '読み取り専用 MCP（stdio / HTTP）'
-                      : 'Read-only MCP (stdio & HTTP)',
+                      ? '読み取り専用 4 ツール（search / read_page / scrape_page / research）'
+                      : 'Four read-only tools: search, read_page, scrape_page, research',
+                  ],
+                  [
+                    'SDK',
+                    lang === 'ja'
+                      ? 'Python・TypeScript・Rust クライアント'
+                      : 'Python, TypeScript, and Rust clients',
                   ],
                 ].map(([ep, desc]) => (
                   <div
@@ -365,14 +457,32 @@ export function OpenSourceShowcase({ lang }: OpenSourceShowcaseProps) {
 
           <div className="os-panel mt-8 overflow-hidden rounded-xl">
             <div className="flex items-center justify-between border-b hairline bg-[var(--surface)] px-4 py-2.5">
-              <div className="flex items-center gap-1">
+              <div
+                className="flex items-center gap-1"
+                role="tablist"
+                aria-label={lang === 'ja' ? 'インストール方法' : 'Install method'}
+              >
                 {INSTALL_TABS.map((t) => {
                   const active = t.id === installId;
                   return (
                     <button
                       key={t.id}
                       type="button"
+                      role="tab"
+                      id={`install-tab-${t.id}`}
+                      aria-controls="install-panel"
+                      aria-selected={active}
+                      tabIndex={active ? 0 : -1}
                       onClick={() => setInstallId(t.id)}
+                      onKeyDown={(event) =>
+                        onTabKeyDown(
+                          event,
+                          INSTALL_TABS.map((tab) => tab.id),
+                          t.id,
+                          'install',
+                          setInstallId,
+                        )
+                      }
                       className="font-mono-tech cursor-pointer rounded-md px-3 py-1.5 text-[12px] transition-colors"
                       style={{
                         backgroundColor: active ? 'var(--bg)' : 'transparent',
@@ -409,9 +519,16 @@ export function OpenSourceShowcase({ lang }: OpenSourceShowcaseProps) {
               </button>
             </div>
 
-            <pre className="font-mono-tech m-0 overflow-x-auto bg-[var(--bg)] p-6 text-[13px] leading-[1.9] text-[var(--ink)]">
-              {activeInstall.cmd}
-            </pre>
+            <div
+              id="install-panel"
+              role="tabpanel"
+              aria-labelledby={`install-tab-${installId}`}
+              tabIndex={0}
+            >
+              <pre className="font-mono-tech m-0 overflow-x-auto bg-[var(--bg)] p-6 text-[13px] leading-[1.9] text-[var(--ink)]">
+                {activeInstall.cmd}
+              </pre>
+            </div>
           </div>
         </div>
       </section>

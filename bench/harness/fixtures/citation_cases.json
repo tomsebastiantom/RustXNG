@@ -1,0 +1,135 @@
+{
+  "version": 1,
+  "note": "Citation Verification Accuracy fixture (ROADMAP 8.2). Each case pairs a claim with a quote and the grounded source passage served by the loopback replay server at pages/<page>. The probe extracts the source text with the release extractor and verifies the quote with the release quote verifier. expected is the status the release verifier should report; conflicts describe multi-source cases where conflict detection must (or must not) fire.",
+  "pages": [
+    {
+      "page": "citation-lease.html",
+      "title": "Why the lease expires",
+      "passage": "A lease that never expires is not a lease, it is a lock. The holder renews the lease every five seconds while it makes progress. If the holder crashes, the lease lapses after ten seconds and another worker can claim the shard. The queue therefore needs one operation, renew, and one deadline."
+    },
+    {
+      "page": "citation-shard.html",
+      "title": "Shard queue latency measurements",
+      "passage": "The median latency of the shard queue is 12 ms under the standard load. A tail of 85 ms appears only when a claim renew storm hits the same shard. Independent benchmarks show similar trends across regions. The 2019 paper introduced the claim protocol still used today."
+    },
+    {
+      "page": "citation-runtime.html",
+      "title": "Runtime defaults",
+      "passage": "The default runtime starts eight worker threads and two index writers. Each worker thread owns a local task queue. The index writers commit at the end of every batch."
+    }
+  ],
+  "cases": [
+    {
+      "id": "lease-exact",
+      "page": "citation-lease.html",
+      "claim": "The queue needs a renew operation and a deadline.",
+      "quote": "The queue therefore needs one operation, renew, and one deadline.",
+      "expected": "ExactMatch"
+    },
+    {
+      "id": "lease-normalized",
+      "page": "citation-lease.html",
+      "claim": "A lease without expiry is a lock.",
+      "quote": "a lease that never expires is not a lease, it is a lock",
+      "expected": "NormalizedMatch"
+    },
+    {
+      "id": "lease-mismatch",
+      "page": "citation-lease.html",
+      "claim": "Leases renew every thirty seconds.",
+      "quote": "Renewals happen on a thirty second schedule after the morning snapshot.",
+      "expected": "Mismatch"
+    },
+    {
+      "id": "shard-exact",
+      "page": "citation-shard.html",
+      "claim": "Median shard queue latency is 12 ms.",
+      "quote": "The median latency of the shard queue is 12 ms under the standard load.",
+      "expected": "ExactMatch"
+    },
+    {
+      "id": "shard-normalized",
+      "page": "citation-shard.html",
+      "claim": "A renew storm causes the tail.",
+      "quote": "A TAIL of 85 MS appears only when a claim renew storm hits the same shard.",
+      "expected": "NormalizedMatch"
+    },
+    {
+      "id": "shard-mismatch",
+      "page": "citation-shard.html",
+      "claim": "The tail appears under network partition.",
+      "quote": "The tail latency grows to 40 ms whenever a network partition splits the cluster.",
+      "expected": "Mismatch"
+    },
+    {
+      "id": "runtime-exact",
+      "page": "citation-runtime.html",
+      "claim": "The default runtime starts eight worker threads.",
+      "quote": "The default runtime starts eight worker threads and two index writers.",
+      "expected": "ExactMatch"
+    },
+    {
+      "id": "runtime-mismatch",
+      "page": "citation-runtime.html",
+      "claim": "The default runtime starts four worker threads.",
+      "quote": "Operators typically run six index writers with a shared queue.",
+      "expected": "Mismatch"
+    }
+  ],
+  "conflicts": [
+    {
+      "id": "latency-conflict",
+      "sources": [
+        {
+          "id": "src-a",
+          "url": "https://a-tech.example.org/latency",
+          "title": "Latency report",
+          "text": "The latency of the shard queue is 12 ms under load. The shard queue documentation also covers installation steps for Linux servers and container images."
+        },
+        {
+          "id": "src-b",
+          "url": "https://b-review.example.net/latency",
+          "title": "Independent review",
+          "text": "The latency of the shard queue is 85 ms under load. Independent benchmarks of the shard queue show similar trends across regions and workloads."
+        }
+      ],
+      "expect_conflict": true
+    },
+    {
+      "id": "year-conflict",
+      "sources": [
+        {
+          "id": "src-c",
+          "url": "https://c-history.example.org/protocol",
+          "title": "Claim protocol history",
+          "text": "The claim protocol was introduced in 2021. The protocol was later revised twice and remains in wide use across queue implementations."
+        },
+        {
+          "id": "src-d",
+          "url": "https://d-paper.example.net/protocol",
+          "title": "Original paper",
+          "text": "The claim protocol was introduced in 2019. The paper also describes the renewal deadline and the crash recovery path in detail."
+        }
+      ],
+      "expect_conflict": true
+    },
+    {
+      "id": "agreeing-sources",
+      "sources": [
+        {
+          "id": "src-e",
+          "url": "https://e-news.example.org/runtime",
+          "title": "Runtime defaults reported",
+          "text": "The runtime starts eight worker threads by default. The report also covers the local task queue design and its work stealing behaviour."
+        },
+        {
+          "id": "src-f",
+          "url": "https://f-blog.example.net/runtime",
+          "title": "Runtime defaults explained",
+          "text": "The runtime starts eight worker threads by default. Each worker owns a local queue and steals work when it runs out of tasks."
+        }
+      ],
+      "expect_conflict": false
+    }
+  ]
+}

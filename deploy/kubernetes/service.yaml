@@ -1,0 +1,22 @@
+# Cluster-internal Service for the RustXNG Deployment.
+# Expose publicly through an Ingress (TLS termination, rate limiting) —
+# see deploy/proxy/ for the proxy-level configuration.
+#
+# No session affinity: with mcp.http = true keep the Deployment at one replica.
+# ClientIP affinity here would only see the ingress controller's address.
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: rustxng
+  labels:
+    app: rustxng
+spec:
+  type: ClusterIP
+  selector:
+    app: rustxng
+  ports:
+    - name: http
+      port: 29483
+      targetPort: http
+      protocol: TCP

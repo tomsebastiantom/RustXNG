@@ -209,10 +209,6 @@ fn array<'a>(value: &'a serde_json::Value, path: &str) -> &'a [serde_json::Value
         .unwrap_or(&[])
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 /// Upstream truncates the ISO timestamp to seconds before parsing it.
 fn iso_date(value: &str) -> String {
     let truncated: String = value.trim().chars().take(19).collect();

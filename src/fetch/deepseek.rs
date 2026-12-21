@@ -9,6 +9,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 
 use crate::fetch::{FetchedPage, PageSource};
+use crate::network::{CappedReadError, read_capped_body};
 use crate::settings::{DeepSeekFetchSettings, Outgoing};
 
 /// Decoded response body bytes accepted from one Fetch call.
@@ -130,25 +131,21 @@ impl DeepSeekSource {
             .map_err(|error| (true, format!("DeepSeek Fetch request failed: {error}")))?;
         let status = response.status();
         let status_code = status.as_u16();
-        let bytes = tokio::time::timeout(self.timeout, async {
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|error| (true, format!("DeepSeek Fetch response failed: {error}")))?
-            {
-                if chunk.len() > MAX_BODY_BYTES - bytes.len() {
-                    return Err((
-                        false,
-                        "DeepSeek Fetch response exceeds the 4 MiB limit".to_string(),
-                    ));
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            Ok::<Vec<u8>, (bool, String)>(bytes)
-        })
+        let bytes = tokio::time::timeout(
+            self.timeout,
+            read_capped_body(&mut response, MAX_BODY_BYTES),
+        )
         .await
-        .map_err(|_| (true, "DeepSeek Fetch response timed out".to_string()))??;
+        .map_err(|_| (true, "DeepSeek Fetch response timed out".to_string()))?
+        .map_err(|error| match error {
+            CappedReadError::Transport(error) => {
+                (true, format!("DeepSeek Fetch response failed: {error}"))
+            }
+            CappedReadError::TooLarge => (
+                false,
+                "DeepSeek Fetch response exceeds the 4 MiB limit".to_string(),
+            ),
+        })?;
         if !status.is_success() {
             let retryable = matches!(status_code, 408 | 429 | 500..=599);
             let message = Self::error_message(&bytes);

@@ -19,7 +19,7 @@ Small documentation fixes can go straight to a PR. Follow [CODE_OF_CONDUCT.md](C
 ## Development setup
 
 Use stable Rust (minimum 1.89 for the current lockfile) and a C build toolchain.
-PDF tests also require Poppler (`pdftotext`) and Japanese CMap data; see [page extraction requirements](README.md#use-from-an-ai-agent).
+PDF tests also require Poppler (`pdftotext`) and Japanese CMap data; see [page extraction requirements](README.md#http-api).
 
 ```bash
 git clone https://github.com/RustXNG/RustXNG.git

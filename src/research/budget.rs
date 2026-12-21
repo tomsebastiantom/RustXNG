@@ -295,6 +295,8 @@ impl ResearchBudget {
                 .cloned()
                 .collect(),
             llm_used: full.llm_used,
+            content_trust: full.content_trust.clone(),
+            note: full.note.clone(),
             depth: full.depth,
             stages_completed: full.stages_completed,
             ..ResearchReport::default()
@@ -618,6 +620,8 @@ fn trim(full: &ResearchReport, keep: &Keep, evidence: Option<EvidenceBundle>) ->
             .cloned()
             .collect(),
         llm_used: full.llm_used,
+        content_trust: full.content_trust.clone(),
+        note: full.note.clone(),
         elapsed_ms: full.elapsed_ms,
         status: full.status,
         truncated: full.truncated,
@@ -675,6 +679,30 @@ mod tests {
             },
             cancel,
         )
+    }
+
+    #[test]
+    fn partial_reports_keep_the_trust_caveat_with_retained_excerpts() {
+        let full = ResearchReport {
+            sources: vec![ResearchSource {
+                content: "An excerpt from the provider.".into(),
+                url: "https://example.test/report".into(),
+                title: "Report".into(),
+                query: "q".into(),
+                source_id: "s1".into(),
+                stage: 1,
+                published: None,
+                modified: None,
+                fetched_at: None,
+            }],
+            content_trust: Some(crate::research::CONTENT_TRUST_UNTRUSTED.into()),
+            note: Some(crate::research::UNTRUSTED_CONTENT_NOTE.into()),
+            ..ResearchReport::default()
+        };
+        let partial = requests(2, CancelToken::never()).finish_partial(&full);
+        assert_eq!(partial.sources[0].content, full.sources[0].content);
+        assert_eq!(partial.content_trust, full.content_trust);
+        assert_eq!(partial.note, full.note);
     }
 
     #[test]

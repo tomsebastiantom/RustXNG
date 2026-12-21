@@ -153,10 +153,6 @@ impl Engine for Mastodon {
     }
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 /// Upstream keeps only the date part of `created_at`.
 fn date_only(value: &str) -> String {
     value.trim().chars().take(10).collect()

@@ -24,6 +24,1441 @@ const MAX_CHARS: usize = 4_000;
 /// Elements whose text is markup or scripting rather than readable content.
 const NON_CONTENT: &[&str] = &["script", "style", "template", "noscript"];
 
+/// Deepest element nesting [`parse_html`] accepts, the depth browsers use.
+pub const MAX_HTML_DEPTH: usize = 512;
+
+/// Parses served HTML, refusing excessive nesting and attribute counts.
+///
+/// The parser searches its open elements on most tags and a tag's attributes
+/// on each new one, so hostile markup can cost quadratic time.
+pub fn parse_html(body: &str) -> Result<Html, String> {
+    nesting::check(body)?;
+    Ok(Html::parse_document(body))
+}
+
+/// Parses running at once in the process, whichever endpoint asked.
+static PARSERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// Runs parsing work on the blocking pool under the process-wide limit.
+pub(crate) async fn run_parser<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let permit = PARSERS
+        .acquire()
+        .await
+        .map_err(|_| "the page could not be processed".to_string())?;
+    tokio::task::spawn_blocking(move || {
+        // Owned by the work: a caller that gives up does not stop the parse.
+        let _permit = permit;
+        work()
+    })
+    .await
+    // A join error can carry the panic payload; keep it out of the answer.
+    .map_err(|_| "the page could not be processed".to_string())
+}
+
+/// A linear estimate of how deeply the parser will nest a document.
+mod nesting {
+    use super::MAX_HTML_DEPTH;
+
+    /// Most formatting elements a document may make the parser reopen. Each new
+    /// block reopens every unclosed `<b>`, so few bytes can create many elements.
+    const MAX_REOPENED_ELEMENTS: usize = 100_000;
+
+    /// Most attributes on one tag. The tokenizer compares each new attribute
+    /// with all earlier ones, end tags and unterminated tags included.
+    const MAX_TAG_ATTRIBUTES: usize = 256;
+
+    /// Most attributes on all `<html>` and `<body>` tags together, which the
+    /// parser merges into one element each.
+    const MAX_ROOT_ATTRIBUTES: usize = 512;
+
+    /// Checks the nesting of `body` in one pass, without building a tree.
+    pub(super) fn check(body: &str) -> Result<(), String> {
+        let bytes = body.as_bytes();
+        let mut framesets = Framesets::default();
+        let mut open = OpenElements::default();
+        let mut roots = RootAttributes::default();
+        let mut at = 0;
+        while let Some(found) = find_byte(bytes, b'<', at) {
+            open.text(&bytes[at..found])?;
+            let rest = &bytes[found..];
+            let Some(&next) = rest.get(1) else { break };
+            at = if rest.starts_with(b"<!--") {
+                comment_end(bytes, found + 4)
+            } else if rest.starts_with(b"<![CDATA[") && open.in_foreign_element() {
+                find(bytes, b"]]>", found + 9).map_or(bytes.len(), |end| end + 3)
+            } else if next.is_ascii_alphabetic() {
+                let Some((tag, end)) = Tag::read(bytes, found + 1)? else {
+                    break;
+                };
+                roots.add(&tag)?;
+                if tag.name.eq_ignore_ascii_case(b"frameset") {
+                    framesets.start(bytes, found)?;
+                }
+                match open.start(&tag)? {
+                    Content::Markup => end,
+                    Content::Raw => raw_text_end(bytes, end, tag.name)?,
+                    Content::Plaintext => break,
+                }
+            } else if next == b'/' && rest.get(2).is_some_and(u8::is_ascii_alphabetic) {
+                let Some((tag, end)) = Tag::read(bytes, found + 2)? else {
+                    break;
+                };
+                open.end(&tag)?;
+                end
+            } else if matches!(next, b'!' | b'?' | b'/') {
+                find_byte(bytes, b'>', found + 2).map_or(bytes.len(), |end| end + 1)
+            } else {
+                open.text(b"<")?;
+                found + 1
+            };
+        }
+        Ok(())
+    }
+
+    /// Most `<frameset>` tags a document may hold, nested or not.
+    const MAX_FRAMESETS: usize = MAX_HTML_DEPTH / 2;
+
+    /// Most times a document is read again from a frameset that the earlier
+    /// readings missed; each reading costs a full pass.
+    const MAX_FRAMESET_READINGS: usize = 8;
+
+    /// The framesets of a document.
+    ///
+    /// A frameset makes the parser ignore nearly every other tag, so what the
+    /// stack of open elements says about the nesting below it would be wrong.
+    #[derive(Default)]
+    struct Framesets {
+        /// Where the tags lie if the first one takes effect, in order.
+        tags: Option<Vec<usize>>,
+        counted_literally: bool,
+        readings: usize,
+    }
+
+    impl Framesets {
+        /// Accounts for the frameset start tag at `at`.
+        fn start(&mut self, bytes: &[u8], at: usize) -> Result<(), String> {
+            let Some(tags) = &self.tags else {
+                self.tags = Some(frameset_tags(bytes, at)?);
+                return Ok(());
+            };
+            if tags.binary_search(&at).is_ok() {
+                return Ok(());
+            }
+            // The parser may have ignored the first tag and take effect here,
+            // reading what follows differently: only a plain count is safe.
+            if !self.counted_literally {
+                let literal = (0..bytes.len())
+                    .filter(|&at| bytes[at] == b'<' && starts_tag(&bytes[at..], b"<", b"frameset"));
+                if literal.count() > MAX_FRAMESETS {
+                    return Err(too_deep());
+                }
+                self.counted_literally = true;
+            }
+            // That other reading may also turn raw text into tags.
+            self.readings += 1;
+            if self.readings > MAX_FRAMESET_READINGS {
+                return Err(too_deep());
+            }
+            self.tags = Some(frameset_tags(bytes, at)?);
+            Ok(())
+        }
+    }
+
+    /// The frameset start tags from `at` on, read as inside a frameset.
+    ///
+    /// There only `<noframes>` holds raw text. Scripts and other text-only
+    /// elements are ignored, which makes their content markup.
+    fn frameset_tags(bytes: &[u8], mut at: usize) -> Result<Vec<usize>, String> {
+        let mut tags = Vec::new();
+        let mut roots = RootAttributes::default();
+        while let Some(found) = find_byte(bytes, b'<', at) {
+            let rest = &bytes[found..];
+            let Some(&next) = rest.get(1) else { break };
+            at = if rest.starts_with(b"<!--") {
+                comment_end(bytes, found + 4)
+            } else if next.is_ascii_alphabetic() {
+                let Some((tag, end)) = Tag::read(bytes, found + 1)? else {
+                    break;
+                };
+                roots.add(&tag)?;
+                if tag.name.eq_ignore_ascii_case(b"frameset") {
+                    if tags.len() >= MAX_FRAMESETS {
+                        return Err(too_deep());
+                    }
+                    tags.push(found);
+                }
+                if tag.name.eq_ignore_ascii_case(b"noframes") {
+                    raw_text_end(bytes, end, tag.name)?
+                } else {
+                    end
+                }
+            } else if next == b'/' && rest.get(2).is_some_and(u8::is_ascii_alphabetic) {
+                let Some((_, end)) = Tag::read(bytes, found + 2)? else {
+                    break;
+                };
+                end
+            } else if matches!(next, b'!' | b'?' | b'/') {
+                find_byte(bytes, b'>', found + 2).map_or(bytes.len(), |end| end + 1)
+            } else {
+                found + 1
+            };
+        }
+        Ok(tags)
+    }
+
+    fn find_byte(bytes: &[u8], wanted: u8, from: usize) -> Option<usize> {
+        let rest = bytes.get(from..)?;
+        Some(from + rest.iter().position(|&byte| byte == wanted)?)
+    }
+
+    fn find(bytes: &[u8], wanted: &[u8], mut from: usize) -> Option<usize> {
+        loop {
+            from = find_byte(bytes, wanted[0], from)?;
+            if bytes[from..].starts_with(wanted) {
+                return Some(from);
+            }
+            from += 1;
+        }
+    }
+
+    /// Where a comment whose content starts at `from` ends.
+    fn comment_end(bytes: &[u8], from: usize) -> usize {
+        let rest = &bytes[from..];
+        if rest.starts_with(b">") {
+            return from + 1;
+        }
+        if rest.starts_with(b"->") {
+            return from + 2;
+        }
+        let mut at = from;
+        while let Some(found) = find(bytes, b"--", at) {
+            let rest = &bytes[found + 2..];
+            if rest.starts_with(b">") {
+                return found + 3;
+            }
+            if rest.starts_with(b"!>") {
+                return found + 4;
+            }
+            at = found + 1;
+        }
+        bytes.len()
+    }
+
+    /// Whether `bytes` starts with `prefix`, the tag name and a name delimiter.
+    fn starts_tag(bytes: &[u8], prefix: &[u8], name: &[u8]) -> bool {
+        let end = prefix.len() + name.len();
+        bytes.len() > end
+            && bytes.starts_with(prefix)
+            && bytes[prefix.len()..end].eq_ignore_ascii_case(name)
+            && (bytes[end].is_ascii_whitespace() || matches!(bytes[end], b'/' | b'>'))
+    }
+
+    /// Where the text-only element `name` ends, past its end tag.
+    fn raw_text_end(bytes: &[u8], from: usize, name: &[u8]) -> Result<usize, String> {
+        let script = name.eq_ignore_ascii_case(b"script");
+        // A `<script>` inside `<!--` in a script hides the next `</script>`.
+        let (mut escaped, mut hidden) = (false, false);
+        let mut at = from;
+        while let Some(&byte) = bytes.get(at) {
+            let rest = &bytes[at..];
+            if byte == b'<' {
+                if script && !escaped && rest.starts_with(b"<!--") {
+                    escaped = true;
+                    // The dashes may also be those of `-->`, as in `<!-->`.
+                    at += 2;
+                    continue;
+                }
+                if starts_tag(rest, b"</", name) {
+                    if !hidden {
+                        let tag = Tag::read(bytes, at + 2)?;
+                        return Ok(tag.map_or(bytes.len(), |(_, end)| end));
+                    }
+                    hidden = false;
+                } else if escaped && starts_tag(rest, b"<", name) {
+                    hidden = true;
+                }
+            } else if escaped && rest.starts_with(b"-->") {
+                (escaped, hidden) = (false, false);
+            }
+            at += 1;
+        }
+        Ok(bytes.len())
+    }
+
+    /// One tag as the tokenizer sees it.
+    struct Tag<'a> {
+        name: &'a [u8],
+        attributes: &'a [u8],
+        attribute_count: usize,
+        self_closing: bool,
+        /// Has a `color`, `face` or `size` attribute, which makes `<font>` HTML.
+        styles_font: bool,
+    }
+
+    impl<'a> Tag<'a> {
+        /// Reads the tag whose name starts at `start`, up to past its `>`.
+        ///
+        /// Fails on too many attributes even when the tag never ends.
+        fn read(bytes: &'a [u8], start: usize) -> Result<Option<(Self, usize)>, String> {
+            let mut count = 0;
+            let tag = Self::scan(bytes, start, &mut count);
+            if count > MAX_TAG_ATTRIBUTES {
+                return Err(too_many_attributes());
+            }
+            Ok(tag)
+        }
+
+        fn scan(bytes: &'a [u8], start: usize, count: &mut usize) -> Option<(Self, usize)> {
+            let length_of = |from: usize, stop: fn(u8) -> bool| {
+                let rest = &bytes[from..];
+                rest.iter().position(|&byte| stop(byte))
+            };
+            let name_end = start
+                + length_of(start, |b| {
+                    b.is_ascii_whitespace() || matches!(b, b'/' | b'>')
+                })?;
+            let mut tag = Tag {
+                name: &bytes[start..name_end],
+                attributes: &[],
+                attribute_count: 0,
+                self_closing: false,
+                styles_font: false,
+            };
+            let mut at = name_end;
+            loop {
+                at += length_of(at, |b| !b.is_ascii_whitespace())?;
+                match bytes[at] {
+                    b'>' => {
+                        tag.attributes = &bytes[name_end..at];
+                        tag.attribute_count = *count;
+                        return Some((tag, at + 1));
+                    }
+                    b'/' => {
+                        at += 1;
+                        tag.self_closing = bytes.get(at) == Some(&b'>');
+                        continue;
+                    }
+                    _ => {}
+                }
+                *count += 1;
+                if *count > MAX_TAG_ATTRIBUTES {
+                    return None;
+                }
+                // A leading `=` belongs to the attribute name.
+                let end = at
+                    + 1
+                    + length_of(at + 1, |b| {
+                        b.is_ascii_whitespace() || matches!(b, b'/' | b'>' | b'=')
+                    })?;
+                let name = &bytes[at..end];
+                tag.styles_font |= [&b"color"[..], b"face", b"size"]
+                    .iter()
+                    .any(|known| name.eq_ignore_ascii_case(known));
+                at = end + length_of(end, |b| !b.is_ascii_whitespace())?;
+                if bytes[at] != b'=' {
+                    continue;
+                }
+                at += 1;
+                at += length_of(at, |b| !b.is_ascii_whitespace())?;
+                at = match bytes[at] {
+                    quote @ (b'"' | b'\'') => find_byte(bytes, quote, at + 1)? + 1,
+                    _ => at + length_of(at, |b| b.is_ascii_whitespace() || b == b'>')?,
+                };
+            }
+        }
+    }
+
+    /// Counts the attributes merged into the document's root elements.
+    #[derive(Default)]
+    struct RootAttributes(usize);
+
+    impl RootAttributes {
+        fn add(&mut self, tag: &Tag<'_>) -> Result<(), String> {
+            let is_root = [&b"html"[..], b"body"]
+                .iter()
+                .any(|name| tag.name.eq_ignore_ascii_case(name));
+            if is_root {
+                self.0 += tag.attribute_count;
+                if self.0 > MAX_ROOT_ATTRIBUTES {
+                    return Err(too_many_attributes());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// How the tokenizer reads what follows a start tag.
+    enum Content {
+        Markup,
+        Raw,
+        Plaintext,
+    }
+
+    /// How an element behaves on the parser's stack of open elements.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        Other,
+        Block,
+        P,
+        Li,
+        /// `dd` or `dt`.
+        Definition,
+        Heading,
+        Formatting,
+        Button,
+        Form,
+        Object,
+        Select,
+        Option,
+        Optgroup,
+        Ruby,
+        /// `rb`, `rp`, `rt` or `rtc`.
+        RubyText,
+        Table,
+        Caption,
+        /// `tbody`, `thead`, `tfoot` or `colgroup`.
+        Section,
+        Row,
+        Cell,
+        Template,
+        Svg,
+        Math,
+        Void,
+        Raw,
+        Plaintext,
+        Ignored,
+    }
+
+    /// Longest name [`Kind::of`] knows; longer ones are ordinary elements.
+    const LONGEST_KNOWN_NAME: usize = 10;
+
+    impl Kind {
+        fn of(name: &[u8]) -> Self {
+            let mut lower = [0; LONGEST_KNOWN_NAME];
+            let Some(lower) = lower.get_mut(..name.len()) else {
+                return Self::Other;
+            };
+            lower.copy_from_slice(name);
+            lower.make_ascii_lowercase();
+            match &*lower {
+                b"address" | b"article" | b"aside" | b"blockquote" | b"center" | b"details"
+                | b"dialog" | b"dir" | b"div" | b"dl" | b"fieldset" | b"figcaption" | b"figure"
+                | b"footer" | b"header" | b"hgroup" | b"listing" | b"main" | b"menu" | b"nav"
+                | b"ol" | b"pre" | b"search" | b"section" | b"summary" | b"ul" => Self::Block,
+                b"p" => Self::P,
+                b"li" => Self::Li,
+                b"dd" | b"dt" => Self::Definition,
+                b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6" => Self::Heading,
+                b"a" | b"b" | b"big" | b"code" | b"em" | b"font" | b"i" | b"nobr" | b"s"
+                | b"small" | b"strike" | b"strong" | b"tt" | b"u" => Self::Formatting,
+                b"button" => Self::Button,
+                b"form" => Self::Form,
+                b"applet" | b"marquee" | b"object" => Self::Object,
+                b"select" => Self::Select,
+                b"option" => Self::Option,
+                b"optgroup" => Self::Optgroup,
+                b"ruby" => Self::Ruby,
+                b"rb" | b"rp" | b"rt" | b"rtc" => Self::RubyText,
+                b"table" => Self::Table,
+                b"caption" => Self::Caption,
+                b"tbody" | b"thead" | b"tfoot" | b"colgroup" => Self::Section,
+                b"tr" => Self::Row,
+                b"td" | b"th" => Self::Cell,
+                b"template" => Self::Template,
+                b"svg" => Self::Svg,
+                b"math" => Self::Math,
+                b"area" | b"base" | b"basefont" | b"bgsound" | b"br" | b"embed" | b"hr"
+                | b"image" | b"img" | b"input" | b"keygen" | b"link" | b"meta" | b"param"
+                | b"source" | b"track" | b"wbr" => Self::Void,
+                b"iframe" | b"noembed" | b"noframes" | b"noscript" | b"script" | b"style"
+                | b"textarea" | b"title" | b"xmp" => Self::Raw,
+                b"plaintext" => Self::Plaintext,
+                b"body" | b"col" | b"frame" | b"frameset" | b"head" | b"html" => Self::Ignored,
+                _ => Self::Other,
+            }
+        }
+
+        /// Closed implicitly by a block that ends around it.
+        fn is_implied_end(self) -> bool {
+            matches!(
+                self,
+                Self::P
+                    | Self::Li
+                    | Self::Definition
+                    | Self::Option
+                    | Self::Optgroup
+                    | Self::RubyText
+            )
+        }
+
+        fn is_table_part(self) -> bool {
+            matches!(self, Self::Caption | Self::Section | Self::Row | Self::Cell)
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Namespace {
+        Html,
+        Svg,
+        Math,
+    }
+
+    #[derive(Clone, Copy)]
+    struct OpenElement<'a> {
+        name: &'a [u8],
+        kind: Kind,
+        namespace: Namespace,
+        id: u32,
+    }
+
+    impl OpenElement<'_> {
+        fn is_html(&self) -> bool {
+            self.namespace == Namespace::Html
+        }
+
+        /// Foreign elements whose children are parsed as HTML again.
+        fn is_integration_point(&self) -> bool {
+            let named = |names: &[&[u8]]| {
+                names
+                    .iter()
+                    .any(|name| self.name.eq_ignore_ascii_case(name))
+            };
+            match self.namespace {
+                Namespace::Html => false,
+                Namespace::Svg => named(&[b"foreignobject", b"desc", b"title"]),
+                Namespace::Math => named(&[b"mi", b"mo", b"mn", b"ms", b"mtext"]),
+            }
+        }
+
+        fn is(&self, kind: Kind) -> bool {
+            self.is_html() && self.kind == kind
+        }
+
+        /// Ends the search for an element to close.
+        fn is_scope(&self) -> bool {
+            self.is_integration_point()
+                || self.is_html()
+                    && matches!(
+                        self.kind,
+                        Kind::Caption
+                            | Kind::Table
+                            | Kind::Cell
+                            | Kind::Object
+                            | Kind::Select
+                            | Kind::Template
+                    )
+        }
+
+        fn is_special(&self) -> bool {
+            self.is_html()
+                && match self.kind {
+                    Kind::Other
+                    | Kind::Formatting
+                    | Kind::Option
+                    | Kind::Optgroup
+                    | Kind::Ruby
+                    | Kind::RubyText => false,
+                    Kind::Block => ![&b"dialog"[..], b"search"]
+                        .iter()
+                        .any(|name| self.name.eq_ignore_ascii_case(name)),
+                    _ => true,
+                }
+        }
+    }
+
+    /// A formatting element that is reopened until its own end tag closes it.
+    #[derive(Clone, Copy)]
+    struct ActiveFormat<'a> {
+        element: OpenElement<'a>,
+        attributes: &'a [u8],
+        open: bool,
+    }
+
+    /// What table tags do inside the innermost table or template.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TableMode {
+        Table,
+        Body,
+        Row,
+        Cell,
+        Caption,
+        /// A template whose first child has yet to decide the mode.
+        Undecided,
+        /// A template of ordinary content, where table parts are ignored.
+        Flow,
+        /// A template of `<col>`s, where everything else is ignored.
+        Columns,
+    }
+
+    /// The stack of open elements the HTML parser would hold.
+    ///
+    /// Follows the tree-construction rules, since optional end tags are legal and
+    /// misnested ones are common: counting tags would refuse ordinary pages, and
+    /// closing more than the parser does would let hostile ones through.
+    #[derive(Default)]
+    struct OpenElements<'a> {
+        stack: Vec<OpenElement<'a>>,
+        /// Entries are separated by `None` markers where an element such as a
+        /// table cell isolates its formatting.
+        formats: Vec<Option<ActiveFormat<'a>>>,
+        /// One mode for each open table and template.
+        modes: Vec<TableMode>,
+        /// The form that a new `<form>` may not nest in.
+        form: Option<u32>,
+        next_id: u32,
+        reopened: usize,
+    }
+
+    impl<'a> OpenElements<'a> {
+        fn in_foreign_element(&self) -> bool {
+            self.stack.last().is_some_and(|element| !element.is_html())
+        }
+
+        fn push(
+            &mut self,
+            name: &'a [u8],
+            kind: Kind,
+            namespace: Namespace,
+        ) -> Result<u32, String> {
+            // `html` and `body` are always open and not on this stack.
+            if self.stack.len() + 2 >= MAX_HTML_DEPTH {
+                return Err(too_deep());
+            }
+            self.next_id = self.next_id.wrapping_add(1);
+            self.stack.push(OpenElement {
+                name,
+                kind,
+                namespace,
+                id: self.next_id,
+            });
+            Ok(self.next_id)
+        }
+
+        fn pop(&mut self) {
+            let Some(element) = self.stack.pop() else {
+                return;
+            };
+            if element.is(Kind::Table) || element.is(Kind::Template) {
+                self.modes.pop();
+            }
+            if element.is(Kind::Formatting)
+                && let Some(index) = self.format_index(element.id)
+                && let Some(format) = &mut self.formats[index]
+            {
+                format.open = false;
+            }
+        }
+
+        fn truncate(&mut self, length: usize) {
+            while self.stack.len() > length {
+                self.pop();
+            }
+        }
+
+        fn format_index(&self, id: u32) -> Option<usize> {
+            self.formats
+                .iter()
+                .rposition(|entry| entry.is_some_and(|format| format.element.id == id))
+        }
+
+        /// The innermost match that no scope boundary or `barrier` hides.
+        fn in_scope(
+            &self,
+            matches: impl Fn(&OpenElement<'a>) -> bool,
+            barrier: impl Fn(&OpenElement<'a>) -> bool,
+        ) -> Option<usize> {
+            for (index, element) in self.stack.iter().enumerate().rev() {
+                if element.is_html() && matches(element) {
+                    return Some(index);
+                }
+                if element.is_scope() || barrier(element) {
+                    return None;
+                }
+            }
+            None
+        }
+
+        fn close_in_scope(&mut self, matches: impl Fn(&OpenElement<'a>) -> bool) -> bool {
+            let found = self.in_scope(matches, |_| false);
+            if let Some(index) = found {
+                self.truncate(index);
+            }
+            found.is_some()
+        }
+
+        fn close_p(&mut self) {
+            let found = self.in_scope(|e| e.kind == Kind::P, |e| e.is(Kind::Button));
+            if let Some(index) = found {
+                self.truncate(index);
+            }
+        }
+
+        fn close_implied(&mut self, except: &[Kind]) {
+            while let Some(element) = self.stack.last()
+                && element.is_html()
+                && element.kind.is_implied_end()
+                && !except.contains(&element.kind)
+            {
+                self.pop();
+            }
+        }
+
+        fn clear_formats_to_marker(&mut self) {
+            while let Some(Some(_)) = self.formats.pop() {}
+        }
+
+        fn text(&mut self, text: &[u8]) -> Result<(), String> {
+            if text.is_empty() {
+                return Ok(());
+            }
+            // Whitespace between table parts stays in the table.
+            let in_table = self
+                .stack
+                .last()
+                .is_some_and(|e| e.is(Kind::Table) || e.is(Kind::Section) || e.is(Kind::Row));
+            if in_table && text.iter().all(u8::is_ascii_whitespace) {
+                return Ok(());
+            }
+            if self
+                .stack
+                .last()
+                .is_some_and(|e| !e.is_html() && !e.is_integration_point())
+            {
+                return Ok(());
+            }
+            self.reopen_formats()
+        }
+
+        /// Reopens the formatting elements that a closed block took with it.
+        fn reopen_formats(&mut self) -> Result<(), String> {
+            let first = self
+                .formats
+                .iter()
+                .rposition(|entry| entry.is_none_or(|format| format.open))
+                .map_or(0, |index| index + 1);
+            for index in first..self.formats.len() {
+                let Some(format) = self.formats[index] else {
+                    continue;
+                };
+                self.reopened += 1;
+                if self.reopened > MAX_REOPENED_ELEMENTS {
+                    return Err(
+                        "the page could not be read: too much unclosed formatting".to_string()
+                    );
+                }
+                let element = format.element;
+                let id = self.push(element.name, element.kind, element.namespace)?;
+                self.formats[index] = Some(ActiveFormat {
+                    element: OpenElement { id, ..element },
+                    open: true,
+                    ..format
+                });
+            }
+            Ok(())
+        }
+
+        fn in_template(&self) -> bool {
+            self.stack.iter().any(|element| element.is(Kind::Template))
+        }
+
+        /// Whether the position is inside a table but in none of its cells.
+        fn between_cells(&self) -> bool {
+            matches!(
+                self.modes.last(),
+                Some(TableMode::Table | TableMode::Body | TableMode::Row)
+            )
+        }
+
+        fn start(&mut self, tag: &Tag<'a>) -> Result<Content, String> {
+            let kind = Kind::of(tag.name);
+            if let Some(&current) = self.stack.last()
+                && !current.is_html()
+                && !self.reads_as_html(&current, tag, kind)
+            {
+                if !breaks_out_of_foreign(tag) {
+                    if !tag.self_closing {
+                        self.push(tag.name, kind, current.namespace)?;
+                    }
+                    return Ok(Content::Markup);
+                }
+                while let Some(element) = self.stack.last()
+                    && !element.is_html()
+                    && !element.is_integration_point()
+                {
+                    self.pop();
+                }
+            }
+            self.start_html(tag, kind)
+        }
+
+        /// Whether a start tag directly inside the foreign `current` is HTML.
+        fn reads_as_html(&self, current: &OpenElement<'a>, tag: &Tag<'a>, kind: Kind) -> bool {
+            let named = |name: &[u8]| tag.name.eq_ignore_ascii_case(name);
+            if current.namespace == Namespace::Math {
+                if current.name.eq_ignore_ascii_case(b"annotation-xml") {
+                    return kind == Kind::Svg;
+                }
+                if named(b"mglyph") || named(b"malignmark") {
+                    return false;
+                }
+            }
+            current.is_integration_point()
+        }
+
+        fn start_html(&mut self, tag: &Tag<'a>, kind: Kind) -> Result<Content, String> {
+            let html = Namespace::Html;
+            if self.stack.last().is_some_and(|e| e.is(Kind::Template))
+                && kind != Kind::Template
+                && let Some(mode) = self.modes.last_mut()
+            {
+                if *mode == TableMode::Undecided {
+                    if tag.name.eq_ignore_ascii_case(b"col") {
+                        *mode = TableMode::Columns;
+                    } else if !kind.is_table_part() && !is_head_content(tag.name) {
+                        *mode = TableMode::Flow;
+                    }
+                }
+                if *mode == TableMode::Columns {
+                    return Ok(Content::Markup);
+                }
+            }
+            match kind {
+                Kind::Ignored => {
+                    if tag.name.eq_ignore_ascii_case(b"col") {
+                        self.table_part(b"colgroup", Kind::Section, true)?;
+                        if self.stack.last().is_some_and(is_colgroup) {
+                            self.pop();
+                        }
+                    }
+                    return Ok(Content::Markup);
+                }
+                Kind::Plaintext => return Ok(Content::Plaintext),
+                Kind::Raw => {
+                    if tag.name.eq_ignore_ascii_case(b"xmp") {
+                        self.close_p();
+                        self.reopen_formats()?;
+                    }
+                    return Ok(Content::Raw);
+                }
+                Kind::Void => {
+                    self.start_void(tag)?;
+                    return Ok(Content::Markup);
+                }
+                Kind::Caption | Kind::Section | Kind::Row | Kind::Cell => {
+                    self.table_part(tag.name, kind, true)?;
+                    return Ok(Content::Markup);
+                }
+                Kind::Table => {
+                    while self.between_cells() {
+                        let Some(table) = self.table_index() else {
+                            break;
+                        };
+                        if self.stack[table].is(Kind::Template) {
+                            return Ok(Content::Markup);
+                        }
+                        self.truncate(table);
+                    }
+                }
+                Kind::Template => {
+                    self.formats.push(None);
+                }
+                Kind::Block => self.close_p(),
+                Kind::P => self.close_p(),
+                Kind::Li | Kind::Definition => {
+                    let mut found = None;
+                    for (index, element) in self.stack.iter().enumerate().rev() {
+                        if element.is(kind) {
+                            found = Some(index);
+                            break;
+                        }
+                        let transparent = element.kind == Kind::P
+                            || [&b"address"[..], b"div"]
+                                .iter()
+                                .any(|name| element.name.eq_ignore_ascii_case(name));
+                        if element.is_special() && !transparent {
+                            break;
+                        }
+                    }
+                    if let Some(index) = found {
+                        self.truncate(index);
+                    }
+                    self.close_p();
+                }
+                Kind::Heading => {
+                    self.close_p();
+                    if self.stack.last().is_some_and(|e| e.is(Kind::Heading)) {
+                        self.pop();
+                    }
+                }
+                Kind::Form => return self.start_form(tag),
+                Kind::Button => {
+                    self.close_in_scope(|e| e.kind == Kind::Button);
+                    self.reopen_formats()?;
+                }
+                Kind::Formatting => {
+                    self.start_format(tag)?;
+                    return Ok(Content::Markup);
+                }
+                Kind::Object => {
+                    self.reopen_formats()?;
+                    self.formats.push(None);
+                }
+                Kind::Select => {
+                    if self.close_in_scope(|e| e.kind == Kind::Select) {
+                        return Ok(Content::Markup);
+                    }
+                    self.reopen_formats()?;
+                }
+                Kind::Option | Kind::Optgroup => {
+                    if self
+                        .in_scope(|e| e.kind == Kind::Select, |_| false)
+                        .is_some()
+                    {
+                        let except: &[Kind] = match kind {
+                            Kind::Option => &[Kind::Optgroup],
+                            _ => &[],
+                        };
+                        self.close_implied(except);
+                    } else if self.stack.last().is_some_and(|e| e.is(Kind::Option)) {
+                        self.pop();
+                    }
+                    self.reopen_formats()?;
+                }
+                Kind::RubyText => {
+                    if self.in_scope(|e| e.kind == Kind::Ruby, |_| false).is_some() {
+                        self.close_implied(&[]);
+                    }
+                }
+                Kind::Svg | Kind::Math => {
+                    self.reopen_formats()?;
+                    if !tag.self_closing {
+                        let namespace = match kind {
+                            Kind::Svg => Namespace::Svg,
+                            _ => Namespace::Math,
+                        };
+                        self.push(tag.name, kind, namespace)?;
+                    }
+                    return Ok(Content::Markup);
+                }
+                Kind::Ruby | Kind::Other => self.reopen_formats()?,
+            }
+            self.push(tag.name, kind, html)?;
+            match kind {
+                Kind::Table => self.modes.push(TableMode::Table),
+                Kind::Template => self.modes.push(TableMode::Undecided),
+                _ => {}
+            }
+            Ok(Content::Markup)
+        }
+
+        fn start_void(&mut self, tag: &Tag<'a>) -> Result<(), String> {
+            let named =
+                |names: &[&[u8]]| names.iter().any(|name| tag.name.eq_ignore_ascii_case(name));
+            if named(&[b"hr"]) {
+                self.close_p();
+                if self
+                    .in_scope(|e| e.kind == Kind::Select, |_| false)
+                    .is_some()
+                {
+                    self.close_implied(&[]);
+                }
+            } else if named(&[b"input"]) {
+                self.close_in_scope(|e| e.kind == Kind::Select);
+                self.reopen_formats()?;
+            } else if named(&[
+                b"area", b"br", b"embed", b"image", b"img", b"keygen", b"wbr",
+            ]) {
+                self.reopen_formats()?;
+            }
+            Ok(())
+        }
+
+        fn start_form(&mut self, tag: &Tag<'a>) -> Result<Content, String> {
+            let in_template = self.in_template();
+            if !in_template && self.form.is_some() {
+                return Ok(Content::Markup);
+            }
+            if self.between_cells() {
+                // Opened and closed at once; its end tag finds nothing open.
+                if !in_template {
+                    self.form = Some(0);
+                }
+                return Ok(Content::Markup);
+            }
+            self.close_p();
+            let id = self.push(tag.name, Kind::Form, Namespace::Html)?;
+            if !in_template {
+                self.form = Some(id);
+            }
+            Ok(Content::Markup)
+        }
+
+        /// The innermost table or template.
+        fn table_index(&self) -> Option<usize> {
+            self.stack
+                .iter()
+                .rposition(|e| e.is(Kind::Table) || e.is(Kind::Template))
+        }
+
+        /// Processes the start or end tag of a table part, or a `</table>`.
+        ///
+        /// Like the parser, closes one enclosing part after another until a
+        /// mode takes or ignores the tag.
+        fn table_part(&mut self, name: &'a [u8], kind: Kind, start: bool) -> Result<(), String> {
+            let Some(base) = self.table_index() else {
+                return Ok(());
+            };
+            let in_table = self.stack[base].is(Kind::Table);
+            let end_of = |wanted: Kind| !start && kind == wanted;
+            loop {
+                let above = |matches: &dyn Fn(&OpenElement<'a>) -> bool| {
+                    let found = self.stack[base + 1..]
+                        .iter()
+                        .rposition(|e| e.is_html() && matches(e));
+                    found.map(|offset| base + 1 + offset)
+                };
+                let named = above(&|e| e.name.eq_ignore_ascii_case(name)).is_some();
+                let row = above(&|e| e.kind == Kind::Row);
+                let section = above(&|e| e.kind == Kind::Section && !is_colgroup(e));
+                let mode = self.modes.last_mut();
+                let mode = mode.expect("one mode per open table and template");
+                match *mode {
+                    TableMode::Flow | TableMode::Columns => return Ok(()),
+                    TableMode::Undecided if !start => return Ok(()),
+                    TableMode::Undecided => {
+                        *mode = match kind {
+                            Kind::Row => TableMode::Body,
+                            Kind::Cell => TableMode::Row,
+                            _ => TableMode::Table,
+                        };
+                    }
+                    TableMode::Cell => {
+                        let closes = match kind {
+                            _ if start => true,
+                            Kind::Table => in_table,
+                            Kind::Caption => false,
+                            _ => named && !name.eq_ignore_ascii_case(b"colgroup"),
+                        };
+                        let ends_cell = end_of(Kind::Cell);
+                        let cell = above(&|e| {
+                            e.kind == Kind::Cell
+                                && (!ends_cell || e.name.eq_ignore_ascii_case(name))
+                        });
+                        let Some(cell) = cell.filter(|_| closes) else {
+                            return Ok(());
+                        };
+                        *mode = TableMode::Row;
+                        self.truncate(cell);
+                        self.clear_formats_to_marker();
+                        if ends_cell {
+                            return Ok(());
+                        }
+                    }
+                    TableMode::Caption => {
+                        let closes = start || matches!(kind, Kind::Caption | Kind::Table);
+                        let caption = above(&|e| e.kind == Kind::Caption);
+                        let Some(caption) = caption.filter(|_| closes) else {
+                            return Ok(());
+                        };
+                        *mode = TableMode::Table;
+                        self.truncate(caption);
+                        self.clear_formats_to_marker();
+                        if end_of(Kind::Caption) {
+                            return Ok(());
+                        }
+                    }
+                    TableMode::Row => {
+                        if start && kind == Kind::Cell {
+                            *mode = TableMode::Cell;
+                            self.truncate(row.unwrap_or(base) + 1);
+                            self.formats.push(None);
+                            self.push(name, kind, Namespace::Html)?;
+                            return Ok(());
+                        }
+                        let closes = match kind {
+                            _ if start => true,
+                            Kind::Row | Kind::Table => true,
+                            Kind::Section => named && !name.eq_ignore_ascii_case(b"colgroup"),
+                            _ => false,
+                        };
+                        let Some(row) = row.filter(|_| closes) else {
+                            return Ok(());
+                        };
+                        *mode = TableMode::Body;
+                        self.truncate(row);
+                        if end_of(Kind::Row) {
+                            return Ok(());
+                        }
+                    }
+                    TableMode::Body => {
+                        if start && matches!(kind, Kind::Row | Kind::Cell) {
+                            *mode = TableMode::Row;
+                            self.truncate(section.unwrap_or(base) + 1);
+                            if kind == Kind::Row {
+                                self.push(name, kind, Namespace::Html)?;
+                                return Ok(());
+                            }
+                            self.push(b"tr", Kind::Row, Namespace::Html)?;
+                            continue;
+                        }
+                        let ends_section = end_of(Kind::Section);
+                        let closes = if ends_section {
+                            named && !name.eq_ignore_ascii_case(b"colgroup")
+                        } else {
+                            // The parser forgets `<thead>` in this check.
+                            let body = above(&|e| {
+                                e.kind == Kind::Section && !e.name.eq_ignore_ascii_case(b"thead")
+                            });
+                            (start || kind == Kind::Table) && (in_table || body.is_some())
+                        };
+                        if !closes {
+                            return Ok(());
+                        }
+                        *mode = TableMode::Table;
+                        if let Some(section) = section {
+                            self.truncate(section);
+                        }
+                        if ends_section {
+                            return Ok(());
+                        }
+                    }
+                    TableMode::Table if !start => {
+                        if kind == Kind::Table && in_table {
+                            self.truncate(base);
+                        } else if name.eq_ignore_ascii_case(b"colgroup")
+                            && self.stack.last().is_some_and(is_colgroup)
+                        {
+                            self.pop();
+                        }
+                        return Ok(());
+                    }
+                    TableMode::Table => {
+                        let next = match kind {
+                            Kind::Caption => TableMode::Caption,
+                            Kind::Section if name.eq_ignore_ascii_case(b"colgroup") => {
+                                TableMode::Table
+                            }
+                            _ => TableMode::Body,
+                        };
+                        *mode = next;
+                        self.truncate(base + 1);
+                        if matches!(kind, Kind::Row | Kind::Cell) {
+                            self.push(b"tbody", Kind::Section, Namespace::Html)?;
+                            continue;
+                        }
+                        if kind == Kind::Caption {
+                            self.formats.push(None);
+                        }
+                        self.push(name, kind, Namespace::Html)?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        fn start_format(&mut self, tag: &Tag<'a>) -> Result<(), String> {
+            let named =
+                |element: &OpenElement<'a>, name: &[u8]| element.name.eq_ignore_ascii_case(name);
+            if tag.name.eq_ignore_ascii_case(b"a") {
+                let previous = self
+                    .active_formats()
+                    .find(|(_, format)| named(&format.element, b"a"))
+                    .map(|(_, format)| format.element.id);
+                if let Some(id) = previous {
+                    self.close_format(b"a");
+                    if let Some(index) = self.format_index(id) {
+                        self.formats.remove(index);
+                    }
+                    if let Some(index) = self.stack.iter().rposition(|e| e.id == id) {
+                        self.stack.remove(index);
+                    }
+                }
+            }
+            self.reopen_formats()?;
+            if tag.name.eq_ignore_ascii_case(b"nobr")
+                && self.in_scope(|e| named(e, b"nobr"), |_| false).is_some()
+            {
+                self.close_format(b"nobr");
+                self.reopen_formats()?;
+            }
+            // Only the last three identical elements are ever reopened.
+            let oldest = self
+                .active_formats()
+                .filter(|(_, format)| {
+                    named(&format.element, tag.name) && format.attributes == tag.attributes
+                })
+                .map(|(index, _)| index)
+                .nth(2);
+            if let Some(oldest) = oldest {
+                self.formats.remove(oldest);
+            }
+            let id = self.push(tag.name, Kind::Formatting, Namespace::Html)?;
+            self.formats.push(Some(ActiveFormat {
+                element: OpenElement {
+                    name: tag.name,
+                    kind: Kind::Formatting,
+                    namespace: Namespace::Html,
+                    id,
+                },
+                attributes: tag.attributes,
+                open: true,
+            }));
+            Ok(())
+        }
+
+        /// The formatting entries after the last marker, newest first.
+        fn active_formats(&self) -> impl Iterator<Item = (usize, &ActiveFormat<'a>)> {
+            self.formats
+                .iter()
+                .enumerate()
+                .rev()
+                .map_while(|(index, entry)| Some((index, entry.as_ref()?)))
+        }
+
+        /// The parser's "adoption agency" for a formatting end tag.
+        fn close_format(&mut self, name: &[u8]) {
+            if let Some(current) = self.stack.last()
+                && current.is_html()
+                && current.name.eq_ignore_ascii_case(name)
+                && self.format_index(current.id).is_none()
+            {
+                self.pop();
+                return;
+            }
+            for _ in 0..8 {
+                let found = self
+                    .active_formats()
+                    .find(|(_, format)| format.element.name.eq_ignore_ascii_case(name))
+                    .map(|(index, format)| (index, format.element));
+                let Some((entry, element)) = found else {
+                    self.close_generic(name);
+                    return;
+                };
+                let Some(index) = self.stack.iter().rposition(|e| e.id == element.id) else {
+                    self.formats.remove(entry);
+                    return;
+                };
+                if self.stack[index + 1..].iter().any(OpenElement::is_scope) {
+                    return;
+                }
+                let block = self.stack[index..].iter().position(OpenElement::is_special);
+                let Some(block) = block.map(|offset| index + offset) else {
+                    self.truncate(index);
+                    self.formats.remove(entry);
+                    return;
+                };
+                // The block moves out of the element, which continues inside it.
+                let moved = self.stack.remove(index);
+                self.stack.insert(block, moved);
+                let mut kept = 0;
+                for between in (index..block - 1).rev() {
+                    let id = self.stack[between].id;
+                    let active = self.format_index(id);
+                    kept += 1;
+                    if let Some(active) = active
+                        && kept > 3
+                    {
+                        self.formats.remove(active);
+                    }
+                    if active.is_none() || kept > 3 {
+                        self.stack.remove(between);
+                    }
+                }
+            }
+        }
+
+        /// Closes an element that no rule names, unless a block is in between.
+        fn close_generic(&mut self, name: &[u8]) {
+            for index in (0..self.stack.len()).rev() {
+                let element = &self.stack[index];
+                if element.is_html() && element.name.eq_ignore_ascii_case(name) {
+                    self.truncate(index);
+                    return;
+                }
+                if element.is_special() {
+                    return;
+                }
+            }
+        }
+
+        fn end(&mut self, tag: &Tag<'a>) -> Result<(), String> {
+            let name = tag.name;
+            let kind = Kind::of(name);
+            if self.in_foreign_element() {
+                if kind == Kind::P || name.eq_ignore_ascii_case(b"br") {
+                    while let Some(element) = self.stack.last()
+                        && !element.is_html()
+                        && !element.is_integration_point()
+                    {
+                        self.pop();
+                    }
+                } else {
+                    for index in (0..self.stack.len()).rev() {
+                        let element = &self.stack[index];
+                        if element.is_html() {
+                            break;
+                        }
+                        if element.name.eq_ignore_ascii_case(name) {
+                            self.truncate(index);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            let same_name = |e: &OpenElement<'a>| e.name.eq_ignore_ascii_case(name);
+            match kind {
+                Kind::P => self.close_p(),
+                Kind::Li => {
+                    let list = |e: &OpenElement<'a>| {
+                        e.is_html()
+                            && [&b"ol"[..], b"ul"]
+                                .iter()
+                                .any(|n| e.name.eq_ignore_ascii_case(n))
+                    };
+                    if let Some(index) = self.in_scope(|e| e.kind == Kind::Li, list) {
+                        self.truncate(index);
+                    }
+                }
+                Kind::Heading => {
+                    self.close_in_scope(|e| e.kind == Kind::Heading);
+                }
+                Kind::Block | Kind::Definition | Kind::Button | Kind::Select => {
+                    self.close_in_scope(same_name);
+                }
+                Kind::Object => {
+                    if self.close_in_scope(same_name) {
+                        self.clear_formats_to_marker();
+                    }
+                }
+                Kind::Form => self.end_form(),
+                Kind::Formatting => self.close_format(name),
+                Kind::Template => {
+                    if let Some(index) = self.stack.iter().rposition(|e| e.is(Kind::Template)) {
+                        self.truncate(index);
+                        self.clear_formats_to_marker();
+                    }
+                }
+                Kind::Table | Kind::Caption | Kind::Section | Kind::Row | Kind::Cell => {
+                    self.table_part(name, kind, false)?;
+                }
+                Kind::Void => {
+                    if name.eq_ignore_ascii_case(b"br") {
+                        self.reopen_formats()?;
+                    }
+                }
+                Kind::Ignored | Kind::Raw | Kind::Plaintext => {}
+                Kind::Other
+                | Kind::Option
+                | Kind::Optgroup
+                | Kind::Ruby
+                | Kind::RubyText
+                | Kind::Svg
+                | Kind::Math => self.close_generic(name),
+            }
+            Ok(())
+        }
+
+        fn end_form(&mut self) {
+            if self.in_template() {
+                self.close_in_scope(|e| e.kind == Kind::Form);
+                return;
+            }
+            let Some(id) = self.form.take() else {
+                return;
+            };
+            // Only the form itself closes: what it contains stays open.
+            if let Some(index) = self.in_scope(|e| e.id == id, |_| false) {
+                self.close_implied(&[]);
+                self.stack.remove(index);
+            }
+        }
+    }
+
+    fn is_colgroup(element: &OpenElement<'_>) -> bool {
+        element.is(Kind::Section) && element.name.eq_ignore_ascii_case(b"colgroup")
+    }
+
+    /// Elements that may precede the first child that decides a template.
+    fn is_head_content(name: &[u8]) -> bool {
+        const NAMES: &[&[u8]] = &[
+            b"base",
+            b"basefont",
+            b"bgsound",
+            b"link",
+            b"meta",
+            b"noframes",
+            b"script",
+            b"style",
+            b"title",
+        ];
+        NAMES.iter().any(|known| name.eq_ignore_ascii_case(known))
+    }
+
+    /// Whether the parser leaves SVG or MathML when it meets this start tag.
+    fn breaks_out_of_foreign(tag: &Tag<'_>) -> bool {
+        const NAMES: &[&[u8]] = &[
+            b"b",
+            b"big",
+            b"blockquote",
+            b"body",
+            b"br",
+            b"center",
+            b"code",
+            b"dd",
+            b"div",
+            b"dl",
+            b"dt",
+            b"em",
+            b"embed",
+            b"h1",
+            b"h2",
+            b"h3",
+            b"h4",
+            b"h5",
+            b"h6",
+            b"head",
+            b"hr",
+            b"i",
+            b"img",
+            b"li",
+            b"listing",
+            b"menu",
+            b"meta",
+            b"nobr",
+            b"ol",
+            b"p",
+            b"pre",
+            b"ruby",
+            b"s",
+            b"small",
+            b"span",
+            b"strong",
+            b"strike",
+            b"sub",
+            b"sup",
+            b"table",
+            b"tt",
+            b"u",
+            b"ul",
+            b"var",
+        ];
+        if tag.name.eq_ignore_ascii_case(b"font") {
+            return tag.styles_font;
+        }
+        NAMES.iter().any(|name| tag.name.eq_ignore_ascii_case(name))
+    }
+
+    fn too_many_attributes() -> String {
+        "the page could not be read: too many attributes on one element".to_string()
+    }
+
+    fn too_deep() -> String {
+        format!("the page could not be read: elements nest deeper than {MAX_HTML_DEPTH} levels")
+    }
+}
+
 /// The readable text of a parsed HTML document.
 pub fn main_text(html: &Html) -> String {
     main_text_limited(html, MAX_CHARS)
@@ -100,10 +1535,10 @@ pub(crate) fn main_container(html: &Html) -> Option<ElementRef<'_>> {
         let name = value.name();
         let parent = frames.last();
         let in_semantic = parent.is_some_and(|frame| frame.in_semantic);
-        let in_quote = parent.is_some_and(|frame| frame.in_quote);
+        let around = parent.map_or_else(Surroundings::default, |frame| frame.inside);
         let semantic = is_semantic_container(value);
         if NON_CONTENT.contains(&name)
-            || is_page_chrome_in(&element, || in_semantic || in_quote, || in_quote)
+            || is_page_chrome(&element, around)
             || is_boilerplate(&element)
             || repeats_a_formula(&element)
         {
@@ -113,7 +1548,7 @@ pub(crate) fn main_container(html: &Html) -> Option<ElementRef<'_>> {
             element,
             semantic,
             in_semantic: semantic || in_semantic,
-            in_quote: in_quote || matches!(name, "blockquote" | "figure"),
+            inside: around.inside(element),
             in_link: name == "a" || parent.is_some_and(|frame| frame.in_link),
             candidate: !in_semantic && !semantic && matches!(name, "section" | "div"),
             text: 0,
@@ -139,7 +1574,7 @@ struct ReadabilityFrame<'a> {
     element: ElementRef<'a>,
     semantic: bool,
     in_semantic: bool,
-    in_quote: bool,
+    inside: Surroundings,
     in_link: bool,
     candidate: bool,
     text: usize,
@@ -164,14 +1599,50 @@ fn body_text(html: &Html) -> Option<String> {
 }
 
 fn readable_text(element: ElementRef<'_>) -> String {
-    readable_text_with_tables(element, MAX_TABLE_NESTING)
+    readable_text_with_tables(element, Surroundings::of(element), MAX_TABLE_NESTING)
+}
+
+/// Which enclosing elements decide whether a header or footer is content.
+///
+/// Walks carry this down: looking it up from each element would cost the
+/// depth of the document every time.
+#[derive(Clone, Copy, Default)]
+struct Surroundings {
+    /// Inside an article, a main container, a quotation or a figure.
+    content: bool,
+    /// Inside a quotation or a figure.
+    quotation: bool,
+}
+
+impl Surroundings {
+    /// The surroundings of `element`, from its ancestors.
+    fn of(element: ElementRef<'_>) -> Self {
+        element
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .fold(Self::default(), Self::inside)
+    }
+
+    /// The surroundings of the children of `element`.
+    fn inside(self, element: ElementRef<'_>) -> Self {
+        let value = element.value();
+        let quotation = self.quotation || matches!(value.name(), "blockquote" | "figure");
+        Self {
+            content: self.content || quotation || is_semantic_container(value),
+            quotation,
+        }
+    }
 }
 
 const MAX_TABLE_NESTING: usize = 4;
 
-fn readable_text_with_tables(element: ElementRef<'_>, table_budget: usize) -> String {
+fn readable_text_with_tables(
+    element: ElementRef<'_>,
+    around: Surroundings,
+    table_budget: usize,
+) -> String {
     let mut segments = Vec::new();
-    collect_text(element, &mut segments, table_budget);
+    collect_text(element, around, &mut segments, table_budget);
     join_lines(&segments)
 }
 
@@ -230,76 +1701,85 @@ enum Step<N> {
 ///
 /// The walk is iterative so that a deeply nested page cannot overflow the
 /// stack of the process that extracts its text.
-fn collect_text(element: ElementRef<'_>, out: &mut Vec<Segment>, table_budget: usize) {
-    let mut stack = vec![Step::Enter(*element)];
+fn collect_text(
+    element: ElementRef<'_>,
+    around: Surroundings,
+    out: &mut Vec<Segment>,
+    table_budget: usize,
+) {
+    let mut stack = vec![Step::Enter((*element, around))];
     while let Some(step) = stack.pop() {
-        let node = match step {
+        let (node, around) = match step {
             Step::Break => {
                 out.push(Segment::Break);
                 continue;
             }
-            Step::Enter(node) => node,
+            Step::Enter(entered) => entered,
         };
         if let Some(text) = node.value().as_text() {
             out.push(Segment::Flow(text.to_string()));
             continue;
         }
-        let Some(element) = ElementRef::wrap(node) else {
-            stack.extend(node.children().rev().map(Step::Enter));
-            continue;
-        };
-        let name = element.value().name();
-        if NON_CONTENT.contains(&name)
-            || repeats_a_formula(&element)
-            || is_page_chrome(&element)
-            || is_boilerplate(&element)
-        {
-            continue;
-        }
-        match name {
-            "br" => out.push(Segment::Break),
-            "pre" => out.push(Segment::Pre(preformatted_text(element))),
-            "table" if table_budget > 0 => {
-                out.push(Segment::Pre(render_table(element, table_budget - 1)));
+        let mut inside = around;
+        if let Some(element) = ElementRef::wrap(node) {
+            let name = element.value().name();
+            if NON_CONTENT.contains(&name)
+                || repeats_a_formula(&element)
+                || is_page_chrome(&element, around)
+                || is_boilerplate(&element)
+            {
+                continue;
             }
-            "math" => out.push(Segment::Flow(math_text(element))),
-            _ if BLOCKS.contains(&name) => {
-                out.push(Segment::Break);
-                stack.push(Step::Break);
-                stack.extend(node.children().rev().map(Step::Enter));
+            match name {
+                "br" => {
+                    out.push(Segment::Break);
+                    continue;
+                }
+                "pre" => {
+                    out.push(Segment::Pre(preformatted_text(element, around)));
+                    continue;
+                }
+                "table" if table_budget > 0 => {
+                    let table = render_table(element, around, table_budget - 1);
+                    out.push(Segment::Pre(table));
+                    continue;
+                }
+                "math" => {
+                    out.push(Segment::Flow(math_text(element)));
+                    continue;
+                }
+                _ if BLOCKS.contains(&name) => {
+                    out.push(Segment::Break);
+                    stack.push(Step::Break);
+                }
+                _ => {}
             }
-            _ => stack.extend(node.children().rev().map(Step::Enter)),
+            inside = around.inside(element);
         }
+        let children = node.children().rev();
+        stack.extend(children.map(|child| Step::Enter((child, inside))));
     }
 }
 
 /// Navigation, footers and explicitly hidden subtrees are page chrome, not
 /// article text. Only structural signals are used: class names such as
 /// `related` or `social` also appear in legitimate prose.
-fn is_page_chrome(element: &ElementRef<'_>) -> bool {
-    is_page_chrome_in(
-        element,
-        || inside_content_container(element),
-        || attributes_a_quotation(element),
-    )
-}
-
-fn is_page_chrome_in(
-    element: &ElementRef<'_>,
-    inside_content: impl Fn() -> bool,
-    in_quotation: impl Fn() -> bool,
-) -> bool {
+///
+/// A `<footer>` inside a quotation or a figure is the attribution of that block
+/// rather than the footer of the page, and the header of an article or a
+/// quotation belongs to it, so both are part of the text.
+fn is_page_chrome(element: &ElementRef<'_>, around: Surroundings) -> bool {
     let value = element.value();
     if value.name() == "nav" {
         return true;
     }
-    if value.name() == "aside" && !inside_content() {
+    if value.name() == "aside" && !around.content {
         return true;
     }
-    if value.name() == "footer" && !in_quotation() {
+    if value.name() == "footer" && !around.quotation {
         return true;
     }
-    if value.name() == "header" && !inside_content() {
+    if value.name() == "header" && !around.content {
         return true;
     }
     if value.attr("hidden").is_some() {
@@ -316,27 +1796,8 @@ fn is_page_chrome_in(
         matches!(
             role.as_str(),
             "navigation" | "banner" | "contentinfo" | "search"
-        ) || (role == "complementary" && !inside_content())
+        ) || (role == "complementary" && !around.content)
     })
-}
-
-/// A `<footer>` inside a quotation or a figure is the attribution of that
-/// block rather than the footer of the page, so it is part of the text.
-fn attributes_a_quotation(element: &ElementRef<'_>) -> bool {
-    element
-        .ancestors()
-        .filter_map(|node| node.value().as_element())
-        .any(|ancestor| matches!(ancestor.name(), "blockquote" | "figure"))
-}
-
-/// Content headers belong to their article/main or quotation; page headers do not.
-fn inside_content_container(element: &ElementRef<'_>) -> bool {
-    element
-        .ancestors()
-        .filter_map(|node| node.value().as_element())
-        .any(|ancestor| {
-            is_semantic_container(ancestor) || matches!(ancestor.name(), "blockquote" | "figure")
-        })
 }
 
 /// Names that mark advertising, a consent banner or a subscription box. They
@@ -458,19 +1919,20 @@ fn clean_language(language: &str) -> Option<String> {
 /// The text of a `<pre>` subtree as written, without non-content subtrees;
 /// `<br>` inside it is a line break. Syntax highlighting splits code into many
 /// inline elements, so text nodes are joined without separators.
-fn preformatted_text(pre: ElementRef<'_>) -> String {
+fn preformatted_text(pre: ElementRef<'_>, around: Surroundings) -> String {
     let mut out = String::new();
-    let mut stack = vec![*pre];
-    while let Some(node) = stack.pop() {
+    let mut stack = vec![(*pre, around)];
+    while let Some((node, around)) = stack.pop() {
         if let Some(text) = node.value().as_text() {
             out.push_str(text);
             continue;
         }
+        let mut inside = around;
         if let Some(element) = ElementRef::wrap(node) {
             let name = element.value().name();
             if NON_CONTENT.contains(&name)
                 || repeats_a_formula(&element)
-                || is_page_chrome(&element)
+                || is_page_chrome(&element, around)
                 || is_boilerplate(&element)
                 || is_line_number(&element)
             {
@@ -480,8 +1942,9 @@ fn preformatted_text(pre: ElementRef<'_>) -> String {
                 out.push('\n');
                 continue;
             }
+            inside = around.inside(element);
         }
-        stack.extend(node.children().rev());
+        stack.extend(node.children().rev().map(|child| (child, inside)));
     }
     out
 }
@@ -496,7 +1959,7 @@ const MAX_TABLE_CELL_CHARS: usize = 160;
 ///
 /// Row and column boundaries are the information an AI agent needs from a
 /// table; the flat text of a wide table otherwise reads as one run of words.
-fn render_table(table: ElementRef<'_>, table_budget: usize) -> String {
+fn render_table(table: ElementRef<'_>, around: Surroundings, table_budget: usize) -> String {
     let mut rows = Vec::new();
     collect_rows(table, &mut rows, 0, false);
     let mut lines = Vec::new();
@@ -505,7 +1968,7 @@ fn render_table(table: ElementRef<'_>, table_budget: usize) -> String {
         .children()
         .filter_map(ElementRef::wrap)
         .find(|child| child.value().name() == "caption")
-        .map(|caption| table_cell_text(caption, table_budget))
+        .map(|caption| table_cell_text(caption, around, table_budget))
         .filter(|text| !text.is_empty())
     {
         lines.push(caption);
@@ -528,7 +1991,7 @@ fn render_table(table: ElementRef<'_>, table_budget: usize) -> String {
             if text.len() >= MAX_TABLE_COLUMNS {
                 break;
             }
-            text.push(table_cell_text(cell, table_budget));
+            text.push(table_cell_text(cell, around, table_budget));
             let span = cell
                 .value()
                 .attr("colspan")
@@ -593,8 +2056,8 @@ fn collect_rows<'a>(
 }
 
 /// One cell on a single line: pipes escaped, newlines flattened, bounded.
-fn table_cell_text(cell: ElementRef<'_>, table_budget: usize) -> String {
-    let text = readable_text_with_tables(cell, table_budget);
+fn table_cell_text(cell: ElementRef<'_>, around: Surroundings, table_budget: usize) -> String {
+    let text = readable_text_with_tables(cell, around, table_budget);
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let escaped = flat.replace('|', "\\|");
     truncate(&escaped, MAX_TABLE_CELL_CHARS)
@@ -652,12 +2115,34 @@ const NON_TEXTUAL: &[&str] = &[
 /// agent can quote or follow them; `base` resolves relative `href`/`src` to
 /// absolute URLs.
 pub fn main_markdown(html: &Html, base: Option<&url::Url>, max: usize) -> String {
+    main_markdown_limited(html, base, max).0
+}
+
+/// Most UTF-8 bytes of Markdown rendered, whatever the caller's character
+/// limit, and the most one line may hold before whitespace is collapsed.
+const MAX_MARKDOWN_BYTES: usize = 8 * 1024 * 1024;
+
+/// Deepest list or quotation level shown as such; deeper ones keep their text
+/// at this level, because every line repeats the markers of all its levels.
+const MAX_VISIBLE_NESTING: usize = 16;
+
+/// [`main_markdown`], and whether anything was cut.
+pub(crate) fn main_markdown_limited(
+    html: &Html,
+    base: Option<&url::Url>,
+    max: usize,
+) -> (String, bool) {
     let Some(root) = main_container(html).or_else(|| body_element(html)) else {
-        return String::new();
+        return (String::new(), false);
     };
     let mut renderer = Renderer {
         base,
-        out: Vec::new(),
+        out: String::new(),
+        last: None,
+        // One past each limit is what tells the caller it was hit.
+        room: max.saturating_add(1),
+        byte_room: MAX_MARKDOWN_BYTES + 1,
+        clipped: false,
         line: String::new(),
         line_prefix: String::new(),
         line_heading: false,
@@ -665,20 +2150,14 @@ pub fn main_markdown(html: &Html, base: Option<&url::Url>, max: usize) -> String
         list_epoch: 0,
         quotes: 0,
         marks: Vec::new(),
+        in_code: false,
         anchors: Vec::new(),
     };
     renderer.render(root);
-    let mut markdown = String::new();
-    let mut previous: Option<usize> = None;
-    for block in renderer.out {
-        if !markdown.is_empty() {
-            let same_list = previous.is_some() && previous == block.tight;
-            markdown.push_str(if same_list { "\n" } else { "\n\n" });
-        }
-        markdown.push_str(&block.text);
-        previous = block.tight;
-    }
-    truncate_markdown(&markdown, max)
+    let Renderer { out, clipped, .. } = renderer;
+    let truncated = clipped || prefix_within(&out, max, MAX_MARKDOWN_BYTES).len() < out.len();
+    let markdown = finish_markdown_within(&out, max, MAX_MARKDOWN_BYTES, clipped);
+    (markdown, truncated)
 }
 
 pub(crate) fn code_fence(body: &str) -> String {
@@ -716,17 +2195,33 @@ pub(crate) fn utf8_prefix(text: &str, max_chars: usize) -> &str {
     &text[..end]
 }
 
+/// The longest prefix within both limits that splits no character.
+fn prefix_within(text: &str, max_chars: usize, max_bytes: usize) -> &str {
+    let prefix = utf8_prefix(text, max_chars);
+    let mut end = prefix.len().min(max_bytes);
+    while !prefix.is_char_boundary(end) {
+        end -= 1;
+    }
+    &prefix[..end]
+}
+
 /// Prefers a complete Markdown line when the output limit cuts a document.
 pub(crate) fn truncate_markdown(markdown: &str, max: usize) -> String {
     finish_markdown(markdown, max, false)
 }
 
 pub(crate) fn finish_markdown(markdown: &str, max: usize, clipped: bool) -> String {
-    let prefix = utf8_prefix(markdown, max);
+    finish_markdown_within(markdown, max, usize::MAX, clipped)
+}
+
+/// [`finish_markdown`] that also keeps the result within `max_bytes`.
+fn finish_markdown_within(markdown: &str, max: usize, max_bytes: usize, clipped: bool) -> String {
+    const ELLIPSIS_BYTES: usize = '…'.len_utf8();
+    let prefix = prefix_within(markdown, max, max_bytes);
     if max == 0 || (!clipped && prefix.len() == markdown.len()) {
         return prefix.to_string();
     }
-    let prefix = utf8_prefix(prefix, max - 1);
+    let prefix = prefix_within(prefix, max - 1, max_bytes.saturating_sub(ELLIPSIS_BYTES));
     let complete = prefix.rsplit_once('\n').map_or("", |(lines, _)| lines);
     let Some((marker, width)) = open_fence(complete) else {
         if complete.trim().is_empty() {
@@ -734,10 +2229,12 @@ pub(crate) fn finish_markdown(markdown: &str, max: usize, clipped: bool) -> Stri
         }
         return format!("{}\n…", complete.trim_end());
     };
-    if width + 2 >= max {
+    // The closing fence needs its line break and the ellipsis before it.
+    let fence_bytes = width + 1 + ELLIPSIS_BYTES;
+    if width + 2 >= max || fence_bytes >= max_bytes {
         return format!("{}…", prefix.trim_end());
     }
-    let cut = utf8_prefix(prefix, max - width - 2).trim_end();
+    let cut = prefix_within(prefix, max - width - 2, max_bytes - fence_bytes).trim_end();
     let mut out = format!("{cut}…");
     if open_fence(&out) == Some((marker, width)) {
         out.push('\n');
@@ -808,11 +2305,11 @@ enum Walk<N> {
     Exit(Exit),
 }
 
-/// One emitted block. List items carry the epoch of the top-level list they
-/// belong to: items of the same list join with a single newline while a new
-/// list starts after a blank line.
+/// The block emitted last. List items carry the epoch of the top-level list
+/// they belong to: items of the same list join with a single newline while a
+/// new list starts after a blank line.
 struct Block {
-    text: String,
+    quoted: bool,
     tight: Option<usize>,
 }
 
@@ -820,7 +2317,14 @@ struct Block {
 /// on deeply nested pages.
 struct Renderer<'a> {
     base: Option<&'a url::Url>,
-    out: Vec<Block>,
+    out: String,
+    last: Option<Block>,
+    /// Characters `out` may still take; rendering stops when none are left.
+    room: usize,
+    /// UTF-8 bytes `out` may still take.
+    byte_room: usize,
+    /// The document went on past the room there was.
+    clipped: bool,
     line: String,
     /// The `- ` or `3. ` marker of the list item being collected: it lives
     /// outside `line` because whitespace normalisation would drop the indent.
@@ -834,36 +2338,41 @@ struct Renderer<'a> {
     list_epoch: usize,
     quotes: usize,
     marks: Vec<Mark>,
+    /// One of `marks` is a code span.
+    in_code: bool,
     anchors: Vec<Anchor>,
 }
 
 impl<'a> Renderer<'a> {
     fn render(&mut self, root: ElementRef<'_>) {
-        let mut stack = vec![Walk::Enter(*root)];
+        let mut stack = vec![Walk::Enter((*root, Surroundings::of(root)))];
         while let Some(step) = stack.pop() {
-            match step {
-                Walk::Exit(kind) => self.exit(kind),
-                Walk::Enter(node) => {
-                    if let Some(text) = node.value().as_text() {
-                        self.text(&text.text);
-                        continue;
-                    }
-                    let Some(element) = ElementRef::wrap(node) else {
-                        stack.extend(node.children().rev().map(Walk::Enter));
-                        continue;
-                    };
-                    match self.enter(&element) {
-                        Enter::Skip => {}
-                        Enter::Open => {
-                            stack.extend(node.children().rev().map(Walk::Enter));
-                        }
-                        Enter::Exit(kind) => {
-                            stack.push(Walk::Exit(kind));
-                            stack.extend(node.children().rev().map(Walk::Enter));
-                        }
-                    }
-                }
+            if self.is_full() || self.line.len() > MAX_MARKDOWN_BYTES {
+                self.clipped = true;
+                break;
             }
+            let (node, around) = match step {
+                Walk::Exit(kind) => {
+                    self.exit(kind);
+                    continue;
+                }
+                Walk::Enter(entered) => entered,
+            };
+            if let Some(text) = node.value().as_text() {
+                self.text(&text.text);
+                continue;
+            }
+            let mut inside = around;
+            if let Some(element) = ElementRef::wrap(node) {
+                match self.enter(&element, around) {
+                    Enter::Skip => continue,
+                    Enter::Open => {}
+                    Enter::Exit(kind) => stack.push(Walk::Exit(kind)),
+                }
+                inside = around.inside(element);
+            }
+            let children = node.children().rev();
+            stack.extend(children.map(|child| Walk::Enter((child, inside))));
         }
         self.flush_line();
     }
@@ -871,7 +2380,7 @@ impl<'a> Renderer<'a> {
     /// The opening side of an element: block elements flush the current line,
     /// inline markers and links register themselves for their closing step,
     /// and rendered blocks (`pre`, `table`) emit without descending.
-    fn enter(&mut self, element: &ElementRef<'_>) -> Enter {
+    fn enter(&mut self, element: &ElementRef<'_>, around: Surroundings) -> Enter {
         let name = element.value().name();
         if name == "input"
             && element
@@ -890,7 +2399,7 @@ impl<'a> Renderer<'a> {
         if NON_CONTENT.contains(&name)
             || NON_TEXTUAL.contains(&name)
             || repeats_a_formula(element)
-            || is_page_chrome(element)
+            || is_page_chrome(element, around)
             || is_boilerplate(element)
         {
             return Enter::Skip;
@@ -905,7 +2414,7 @@ impl<'a> Renderer<'a> {
                 Enter::Skip
             }
             "pre" => {
-                let code = preformatted_text(*element);
+                let code = preformatted_text(*element, around);
                 let fence = code_fence(&code);
                 let language = code_language(*element).unwrap_or_default();
                 self.push_block(&format!(
@@ -915,7 +2424,7 @@ impl<'a> Renderer<'a> {
                 Enter::Skip
             }
             "table" => {
-                self.push_block(&render_table(*element, MAX_TABLE_NESTING - 1));
+                self.push_block(&render_table(*element, around, MAX_TABLE_NESTING - 1));
                 Enter::Skip
             }
             "math" => {
@@ -943,7 +2452,10 @@ impl<'a> Renderer<'a> {
                 self.mark("~~", "~~");
                 Enter::Exit(Exit::Mark)
             }
+            // A code span cannot contain another one.
+            "code" | "kbd" | "samp" | "tt" if self.in_code => Enter::Open,
             "code" | "kbd" | "samp" | "tt" => {
+                self.in_code = true;
                 self.mark("`", "`");
                 Enter::Exit(Exit::Mark)
             }
@@ -1008,8 +2520,7 @@ impl<'a> Renderer<'a> {
     }
 
     fn text(&mut self, raw: &str) {
-        let in_code = self.marks.iter().any(|mark| mark.open == "`");
-        if in_code {
+        if self.in_code {
             self.line.push_str(raw);
         } else {
             self.line.push_str(&escape_text(raw));
@@ -1027,43 +2538,81 @@ impl<'a> Renderer<'a> {
     }
 
     fn emit(&mut self, text: &str) {
+        let tight = (!self.lists.is_empty()).then_some(self.list_epoch);
         // A list marker that never collected a line (the item opened with a
         // block such as a code fence or a nested list) is kept as a bare
         // marker line rather than silently dropped.
         if !self.line_prefix.is_empty() {
             let prefix = std::mem::take(&mut self.line_prefix);
-            self.out.push(Block {
-                text: prefix.trim_end().to_string(),
-                tight: (!self.lists.is_empty()).then_some(self.list_epoch),
+            self.separate(Block {
+                quoted: false,
+                tight,
             });
+            self.push(prefix.trim_end());
         }
         if self.quotes == 0 {
-            self.out.push(Block {
-                text: text.to_string(),
-                tight: (!self.lists.is_empty()).then_some(self.list_epoch),
+            self.separate(Block {
+                // Text that happens to start like a quotation can continue it.
+                quoted: text.starts_with('>'),
+                tight,
             });
+            self.push(text);
             return;
         }
-        let prefix = "> ".repeat(self.quotes);
-        let prefixed = format!("{prefix}{}", text.replace('\n', &format!("\n{prefix}")));
+        let quotes = self.quotes.min(MAX_VISIBLE_NESTING);
         // Consecutive quoted blocks merge into one quote joined by a `>`
         // rule instead of ending it and starting another. List items join
         // with a bare newline: a `>` rule between them would split the list.
-        if let Some(last) = self.out.last_mut()
-            && last.text.starts_with('>')
-        {
+        if self.last.as_ref().is_some_and(|last| last.quoted) {
             if self.lists.is_empty() {
-                last.text
-                    .push_str(&format!("\n{}\n{prefixed}", ">".repeat(self.quotes)));
-            } else {
-                last.text.push_str(&format!("\n{prefixed}"));
+                self.push("\n");
+                self.push(&">".repeat(quotes));
             }
+            self.push("\n");
+        } else {
+            self.separate(Block {
+                quoted: true,
+                tight: None,
+            });
+        }
+        let prefix = "> ".repeat(quotes);
+        for (index, line) in text.split('\n').enumerate() {
+            if self.is_full() {
+                break;
+            }
+            if index > 0 {
+                self.push("\n");
+            }
+            self.push(&prefix);
+            self.push(line);
+        }
+    }
+
+    /// Starts `block` after the separator its list membership asks for.
+    fn separate(&mut self, block: Block) {
+        if let Some(last) = &self.last {
+            let same_list = last.tight.is_some() && last.tight == block.tight;
+            self.push(if same_list { "\n" } else { "\n\n" });
+        }
+        self.last = Some(block);
+    }
+
+    /// Appends as much of `text` as there is room for.
+    fn push(&mut self, text: &str) {
+        let fitting = prefix_within(text, self.room, self.byte_room);
+        self.out.push_str(fitting);
+        if fitting.len() < text.len() {
+            self.clipped = true;
+            // A later, narrower character must not slip in after the gap.
+            self.room = 0;
             return;
         }
-        self.out.push(Block {
-            text: prefixed,
-            tight: None,
-        });
+        self.room -= fitting.chars().count();
+        self.byte_room -= fitting.len();
+    }
+
+    fn is_full(&self) -> bool {
+        self.room == 0 || self.byte_room == 0
     }
 
     /// Close the inline buffer into a block line. A list item's `line_prefix`
@@ -1074,45 +2623,62 @@ impl<'a> Renderer<'a> {
     /// the emitted line and their closing steps become no-ops. Leaving them
     /// would let a stale byte offset corrupt the *next* line.
     fn flush_line(&mut self) {
-        // Remove open markers innermost-last-opened first so each `at`
-        // position stays valid while the string shrinks.
         let mut stray: Vec<(usize, usize)> = Vec::new();
         for mark in self.marks.drain(..) {
             stray.push((mark.at, mark.open.len()));
         }
+        self.in_code = false;
         for anchor in self.anchors.drain(..) {
             if anchor.url.is_some() {
                 stray.push((anchor.at, 1));
             }
         }
-        stray.sort_unstable_by_key(|&(at, _)| std::cmp::Reverse(at));
-        for (at, len) in stray {
-            if self.line.len() >= at + len {
-                self.line.replace_range(at..at + len, "");
+        if !stray.is_empty() {
+            stray.sort_unstable();
+            let mut kept = String::with_capacity(self.line.len());
+            let mut from = 0;
+            for (at, len) in stray {
+                if at >= from && at + len <= self.line.len() {
+                    kept.push_str(&self.line[from..at]);
+                    from = at + len;
+                }
             }
+            kept.push_str(&self.line[from..]);
+            self.line = kept;
         }
         let trusted_marker = std::mem::take(&mut self.line_heading);
-        let mut text: Vec<String> = self
-            .line
+        let line = std::mem::take(&mut self.line);
+        let mut lines = line
             .split('\n')
             .map(|line| tidy(&normalise(line)))
             .filter(|line| !line.is_empty())
-            .collect();
-        self.line.clear();
-        if text.is_empty() {
+            .peekable();
+        if lines.peek().is_none() {
             return;
         }
         let prefix = std::mem::take(&mut self.line_prefix);
         // Plain text that begins with a Markdown trigger is escaped so it
         // cannot mint a heading, list, quote or raw-HTML block — except
         // markup this renderer placed there itself.
-        if prefix.is_empty() && !trusted_marker {
-            for segment in &mut text {
-                *segment = escape_leading(segment);
+        let escaped = prefix.is_empty() && !trusted_marker;
+        let indent = " ".repeat(prefix.chars().count());
+        let mut joined = prefix;
+        // Every line repeats the indent, so stop at what can still be shown.
+        let enough = self.room.saturating_mul(4).min(self.byte_room);
+        for (index, line) in lines.enumerate() {
+            if joined.len() > enough {
+                break;
+            }
+            if index > 0 {
+                joined.push('\n');
+                joined.push_str(&indent);
+            }
+            if escaped {
+                joined.push_str(&escape_leading(&line));
+            } else {
+                joined.push_str(&line);
             }
         }
-        let indent = " ".repeat(prefix.chars().count());
-        let joined = format!("{prefix}{}", text.join(&format!("\n{indent}")));
         // A heading marker with no text is markup noise, not a heading.
         if joined.chars().all(|character| character == '#') {
             return;
@@ -1130,6 +2696,7 @@ impl<'a> Renderer<'a> {
 
     fn close_mark(&mut self) {
         if let Some(mark) = self.marks.pop() {
+            self.in_code &= mark.open != "`";
             let content = &self.line[mark.at + mark.open.len()..];
             if content.trim().is_empty() {
                 // Only the open marker was added — or nothing but spaces.
@@ -1212,6 +2779,7 @@ impl<'a> Renderer<'a> {
         let indent = " ".repeat(
             self.lists[..self.lists.len().saturating_sub(1)]
                 .iter()
+                .take(MAX_VISIBLE_NESTING)
                 .map(|list| list.item_width)
                 .sum::<usize>(),
         );
@@ -1228,7 +2796,7 @@ impl<'a> Renderer<'a> {
         }
         let marker = if list.ordered {
             let index = list.next;
-            list.next += 1;
+            list.next = list.next.saturating_add(1);
             format!("{index}. ")
         } else {
             "- ".to_string()

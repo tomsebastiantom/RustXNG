@@ -123,10 +123,6 @@ impl Engine for Vimeo {
     }
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 /// The clip id is the last path segment of the clip link.
 fn video_id(url: &str) -> String {
     url::Url::parse(url)

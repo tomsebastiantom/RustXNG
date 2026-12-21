@@ -16,14 +16,14 @@ What was taken from SearXNG
 Only behaviour, interfaces, configuration shapes and data were ported; no
 Python code was copied line by line. The following are derived from upstream:
 
-  * the query syntax (\`!engine\`, \`!category\`, \`:language\`, \`<timeout\`, \`!!bang\`),
-  * the result merging and scoring rules (\`searx/results.py\`),
-  * the engine settings format and the engine defaults (\`searx/settings.yml\`),
-  * the search API parameters and the response fields (\`searx/webapp.py\`),
+  * the query syntax (`!engine`, `!category`, `:language`, `<timeout`, `!!bang`),
+  * the result merging and scoring rules (`searx/results.py`),
+  * the engine settings format and the engine defaults (`searx/settings.yml`),
+  * the search API parameters and the response fields (`searx/webapp.py`),
   * the engine request URLs, parameters and result fields
-    (\`searx/engines/*.py\`), re-implemented in Rust,
-  * the locale table (\`searx/sxng_locales.py\`, generated file),
-  * the plugin behaviours (\`searx/plugins/*.py\`).
+    (`searx/engines/*.py`), re-implemented in Rust,
+  * the locale table (`searx/sxng_locales.py`, generated file),
+  * the plugin behaviours (`searx/plugins/*.py`).
 
 Because of that derivation this crate is distributed under the same licence,
 AGPL-3.0-or-later. If you publish a modified version — including running a
@@ -37,21 +37,18 @@ Brand assets
   and is not derived from SearXNG. The AGPL-3.0-or-later licence covers the
   source code; it does not grant trademark rights in the name or the logo.
 
-Third party data
+Third-party data
 ----------------
 The bundled external bang list is a reduced, hand written table; upstream ships
-a much larger compressed trie (\`searx/data/external_bangs.json\`) under the
+a much larger compressed trie (`searx/data/external_bangs.json`) under the
 same licence.
-
-Third party crates
-------------------
-The Rust dependencies (axum, tokio, reqwest, serde, scraper, askama, ...) keep
-their own licences (MIT / Apache-2.0 or similar); see \`Cargo.lock\` and the
-respective crate repositories.
 
 Third-party crates
 ------------------
-  Dependencies are permissive (MIT / Apache-2.0 / BSD / ISC / Zlib / Unicode).
+  The Rust dependencies (axum, tokio, reqwest, serde, scraper, askama, ...) keep
+  their own licences (MIT / Apache-2.0 or similar); see `Cargo.lock` and the
+  respective crate repositories. The set shipped today is permissive
+  (MIT / Apache-2.0 / BSD / ISC / Zlib / Unicode).
   `webpki-roots` ships certificate data under CDLA-Permissive-2.0.
   Four transitive crates from the HTML/CSS stack are MPL-2.0 (file-level
   copyleft, compatible with AGPL-3.0-or-later):
@@ -65,8 +62,8 @@ Using RustXNG from an MIT/Apache project
 ----------------------------------------
   RustXNG is AGPL-3.0-or-later, so code that links it inherits AGPL.
   Running it as a separate program (spawning the binary, or talking to its
-  HTTP API on 127.0.0.1) keeps the caller under its own licence; this is how
-  rustdsh (MIT) integrates it.
+  HTTP API on 127.0.0.1) keeps the caller under its own licence; a separate
+  MIT-licensed program integrates it that way.
 
   AGPL section 13: if you run a modified RustXNG as a network service, users
   interacting with it must be offered the corresponding source.

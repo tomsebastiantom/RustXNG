@@ -57,10 +57,6 @@ impl Translated {
     }
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 /// Upstream search syntax: a from-to pair followed by the text.
 fn direction(query: &Query) -> Option<Direction> {
     online_dictionary_direction(&query.query_text()).map(|(from, to, text)| Direction {

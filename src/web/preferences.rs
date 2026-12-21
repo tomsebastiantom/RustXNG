@@ -22,6 +22,14 @@ pub const COOKIE_RESULTS_ON_NEW_TAB: &str = "results_on_new_tab";
 pub const COOKIE_INFINITE_SCROLL: &str = "infinite_scroll";
 pub const COOKIE_CENTER_ALIGNMENT: &str = "center_alignment";
 
+/// Hidden form fields that tell an emptied checkbox group from an absent one.
+///
+/// The preferences template names the same fields.
+pub const ENGINES_SHOWN: &str = "engines_shown";
+pub const PLUGINS_SHOWN: &str = "plugins_shown";
+/// Also accepted from scripted posts to switch image proxying off.
+pub const IMAGE_PROXY_SHOWN: &str = "image_proxy_off";
+
 /// The preferences of one visitor.
 #[derive(Debug, Clone)]
 pub struct Preferences {
@@ -51,7 +59,8 @@ impl Preferences {
             enabled_plugins: settings.plugins.enabled.clone(),
             disabled_plugins: settings.plugins.disabled.clone(),
             language: settings.search.default_lang.clone(),
-            locale: settings.ui.default_locale.clone(),
+            locale: crate::query::language_code_value(&settings.ui.default_locale)
+                .unwrap_or_default(),
             safesearch: settings.search.safe_search,
             image_proxy: settings.server.image_proxy,
             autocomplete: settings.search.autocomplete.clone(),
@@ -81,7 +90,11 @@ impl Preferences {
                 COOKIE_ENABLED_PLUGINS => preferences.enabled_plugins = split_list(&value),
                 COOKIE_DISABLED_PLUGINS => preferences.disabled_plugins = split_list(&value),
                 COOKIE_LANGUAGE => preferences.language = value,
-                COOKIE_LOCALE => preferences.locale = value,
+                COOKIE_LOCALE => {
+                    if let Some(locale) = crate::query::language_code_value(&value) {
+                        preferences.locale = locale;
+                    }
+                }
                 COOKIE_SAFESEARCH => {
                     preferences.safesearch = value.parse().unwrap_or(preferences.safesearch).min(2)
                 }

@@ -87,7 +87,7 @@ impl Engine for MicrosoftLearn {
         for item in items {
             let title = json_str(item, "title");
             let url = json_str(item, "url");
-            if title.is_empty() || !is_http(&url) {
+            if title.is_empty() || !is_http_url(&url) {
                 continue;
             }
             results.push(
@@ -98,10 +98,6 @@ impl Engine for MicrosoftLearn {
         }
         Ok(results)
     }
-}
-
-fn is_http(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
 }
 
 #[cfg(test)]

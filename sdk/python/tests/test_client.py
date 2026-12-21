@@ -17,6 +17,7 @@ import unittest
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -29,6 +30,7 @@ from rustxng import (  # noqa: E402
 from rustxng.client import (  # noqa: E402
     SSE_MAX_LINE_CHARS,
     _iter_sse_lines,
+    _parse_sse,
 )
 from rustxng.types import (  # noqa: E402
     CrawledPage,
@@ -202,6 +204,8 @@ RESEARCH_RESPONSE = {
     "elapsed_ms": 1500,
 }
 
+ALLOW_SECOND_EVENT = threading.Event()
+
 SSE_FRAMES = (
     b"event: query\ndata: {\"query\": \"rust async runtime\"}\n\n"
     b": keepalive comment line\n\n"
@@ -210,7 +214,7 @@ SSE_FRAMES = (
     b"data: plain-text-not-json\n\n"
     b"event: report\ndata: {\"report\": \"Summary [1]\"}\n\n"
     b"event: done\ndata: "
-    + json.dumps(RESEARCH_RESPONSE).encode("utf-8")
+    + json.dumps({"type": "done", "report": RESEARCH_RESPONSE}).encode("utf-8")
     + b"\n\n"
 )
 
@@ -425,6 +429,23 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST" and not (self._last_body() or {}).get("question"):
                 self._json(400, {"error": "missing question"})
                 return
+            if query.get("q") == "slow-stream":
+                def events():
+                    yield b'event: query\ndata: {"query":"first"}\n\n'
+                    if ALLOW_SECOND_EVENT.wait(3):
+                        yield b"event: done\ndata: {}\n\n"
+
+                self._stream(events())
+                return
+            if query.get("q") in {"html-stream", "invalid-json"}:
+                self.send_response(200)
+                self.send_header(
+                    "content-type",
+                    "text/html" if query["q"] == "html-stream" else "application/json",
+                )
+                self.end_headers()
+                self.wfile.write(b"<html>invalid</html>")
+                return
             if query.get("q") == "jsonmode":
                 self._json(200, RESEARCH_RESPONSE)
                 return
@@ -518,6 +539,35 @@ class TestHealthAndReadiness(ClientTestCase):
         self.assertFalse(readiness.ready)
         self.assertEqual(readiness.reasons, ["no engines configured"])
 
+    def test_readiness_schema_fields_are_optional(self) -> None:
+        older = self.client.readyz()
+        self.assertIsNone(older.settings_schema_version)
+        self.assertEqual(older.degraded, [])
+        self.assertEqual(older.engine_status, [])
+        newer = Readiness.from_dict(
+            {
+                "ready": True,
+                "settings_schema_version": 1,
+                "degraded": ["the local index could not be opened"],
+                "engine_status": [
+                    {
+                        "engine": "mwmbl",
+                        "available": False,
+                        "suspended": False,
+                        "resting": False,
+                        "circuit": "open",
+                    }
+                ],
+            }
+        )
+        self.assertEqual(newer.settings_schema_version, 1)
+        self.assertEqual(newer.degraded, ["the local index could not be opened"])
+        self.assertEqual(len(newer.engine_status), 1)
+        self.assertEqual(newer.engine_status[0].engine, "mwmbl")
+        self.assertFalse(newer.engine_status[0].available)
+        self.assertEqual(newer.engine_status[0].circuit, "open")
+        self.assertEqual(newer.extra, {})
+
     def test_context_manager(self) -> None:
         with RustXNGClient(base_url=self.base_url) as client:
             self.assertEqual(client.healthz(), "OK")
@@ -570,6 +620,19 @@ class TestSearch(ClientTestCase):
             include_evidence=True,
             tokenizer="cl100k_base",
             max_tokens=4096,
+            max_results=30,
+            include_domains=["example.com", "example.org"],
+            exclude_domains="ads.example.com",
+            enabled_engines=["mwmbl", "wikipedia"],
+            disabled_engines="other",
+            enabled_plugins=("one", "two"),
+            disabled_plugins="three",
+            strict_engines=True,
+            full=True,
+            strategy="staged",
+            timeout_limit=2.5,
+            locale="en-US",
+            accept_language="en",
         )
         query = self.last_query()
         self.assertEqual(query["include_raw_content"], "1")
@@ -578,6 +641,19 @@ class TestSearch(ClientTestCase):
         self.assertEqual(query["include_evidence"], "1")
         self.assertEqual(query["tokenizer"], "cl100k_base")
         self.assertEqual(query["max_tokens"], "4096")
+        self.assertEqual(query["max_results"], "30")
+        self.assertEqual(query["include_domains"], "example.com,example.org")
+        self.assertEqual(query["exclude_domains"], "ads.example.com")
+        self.assertEqual(query["enabled_engines"], "mwmbl,wikipedia")
+        self.assertEqual(query["disabled_engines"], "other")
+        self.assertEqual(query["enabled_plugins"], "one,two")
+        self.assertEqual(query["disabled_plugins"], "three")
+        self.assertEqual(query["strict_engines"], "1")
+        self.assertEqual(query["full"], "1")
+        self.assertEqual(query["strategy"], "staged")
+        self.assertEqual(query["timeout_limit"], "2.5")
+        self.assertEqual(query["locale"], "en-US")
+        self.assertEqual(query["accept_language"], "en")
 
     def test_response_parsing(self) -> None:
         response = self.client.search("rust")
@@ -677,6 +753,8 @@ class TestScrape(ClientTestCase):
             max_chars=4000,
             accept_language="en",
             if_none_match='"etag"',
+            chunk_tokens=256,
+            chunk_overlap=0,
         )
         request = self.last_request()
         self.assertEqual(request["method"], "POST")
@@ -690,6 +768,8 @@ class TestScrape(ClientTestCase):
         self.assertEqual(body["max_chars"], 4000)
         self.assertEqual(body["accept_language"], "en")
         self.assertEqual(body["if_none_match"], '"etag"')
+        self.assertEqual(body["chunk_tokens"], 256)
+        self.assertEqual(body["chunk_overlap"], 0)
         # Response keeps request order and parses both statuses.
         self.assertEqual(len(report.results), 2)
         self.assertEqual(report.elapsed_ms, 250)
@@ -713,6 +793,9 @@ class TestCrawlMapExtract(ClientTestCase):
             include_links=True,
             include_records=True,
             include_sitemap=True,
+            include_chunks=True,
+            tokenizer="o200k_base",
+            max_tokens=1024,
             include_paths=["/docs", "/blog"],
             exclude_paths="/admin",
             accept_language="en",
@@ -725,6 +808,9 @@ class TestCrawlMapExtract(ClientTestCase):
         self.assertEqual(query["include_links"], "1")
         self.assertEqual(query["include_records"], "1")
         self.assertEqual(query["include_sitemap"], "1")
+        self.assertEqual(query["include_chunks"], "1")
+        self.assertEqual(query["tokenizer"], "o200k_base")
+        self.assertEqual(query["max_tokens"], "1024")
         self.assertEqual(query["include_paths"], "/docs,/blog")
         self.assertEqual(query["exclude_paths"], "/admin")
         self.assertEqual(query["accept_language"], "en")
@@ -796,11 +882,12 @@ class TestResearch(ClientTestCase):
         self.assertEqual(source.url, "https://example.com/tokio")
 
     def test_research_tokenizer_stays_on_get(self) -> None:
-        self.client.research("rust", tokenizer="cl100k_base", max_tokens=1000)
+        self.client.research("rust", tokenizer="cl100k_base", max_tokens=1000, include_evidence=False)
         self.assertEqual(self.last_request()["method"], "GET")
         query = self.last_query()
         self.assertEqual(query["tokenizer"], "cl100k_base")
         self.assertEqual(query["max_tokens"], "1000")
+        self.assertEqual(query["include_evidence"], "0")
 
     def test_research_post_body_for_v050_options(self) -> None:
         report = self.client.research(
@@ -813,6 +900,7 @@ class TestResearch(ClientTestCase):
             queries=["rust async runtime", "tokio vs async-std"],
             tokenizer="cl100k_base",
             max_tokens=8000,
+            include_evidence=True,
         )
         request = self.last_request()
         self.assertEqual(request["method"], "POST")
@@ -828,6 +916,7 @@ class TestResearch(ClientTestCase):
         self.assertEqual(body["queries"], ["rust async runtime", "tokio vs async-std"])
         self.assertEqual(body["tokenizer"], "cl100k_base")
         self.assertEqual(body["max_tokens"], 8000)
+        self.assertIs(body["include_evidence"], True)
         self.assertIsInstance(report, ResearchReport)
 
     def test_research_deadline_504(self) -> None:
@@ -867,6 +956,50 @@ class TestResearchStream(ClientTestCase):
         self.assertEqual(request["method"], "GET")
         query = self.last_query()
         self.assertEqual(query["q"], "rust async runtimes")
+
+    def test_sse_headers_override_client_default_case_insensitively(self) -> None:
+        client = RustXNGClient(self.base_url, headers={"AcCePt": "application/json"})
+        self.assertEqual(next(client.research_stream("rust"))["event"], "query")
+        self.assertEqual(self.last_request()["headers"]["Accept"], "text/event-stream")
+
+    def test_sse_delivers_first_event_while_server_waits_to_send_second(self) -> None:
+        ALLOW_SECOND_EVENT.clear()
+        client = RustXNGClient(self.base_url, timeout=1.0)
+        stream = client.research_stream("slow-stream")
+        try:
+            self.assertEqual(next(stream), {"event": "query", "data": {"query": "first"}})
+            ALLOW_SECOND_EVENT.set()
+            self.assertEqual(list(stream), [{"event": "done", "data": {}}])
+        finally:
+            ALLOW_SECOND_EVENT.set()
+            stream.close()
+
+    def test_sse_rejects_unexpected_media_type(self) -> None:
+        with self.assertRaisesRegex(RustXNGError, "text/html"):
+            self.collect("html-stream")
+
+    def test_sse_wraps_invalid_json_fallback(self) -> None:
+        with self.assertRaises(RustXNGError) as ctx:
+            self.collect("invalid-json")
+        self.assertIsInstance(ctx.exception.__cause__, json.JSONDecodeError)
+
+    def test_sse_wraps_stream_read_failure(self) -> None:
+        class BrokenBody:
+            headers = {"content-type": "text/event-stream"}
+
+            def read(self, _size: int) -> bytes:
+                raise OSError("connection dropped")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return None
+
+        with patch.object(self.client, "_open_stream", return_value=BrokenBody()):
+            with self.assertRaises(RustXNGError) as ctx:
+                self.collect("broken")
+        self.assertIsInstance(ctx.exception.__cause__, OSError)
 
     def test_sse_chunk_boundaries(self) -> None:
         events = self.collect("chunked")
@@ -1035,6 +1168,29 @@ class TestBaseURLValidation(unittest.TestCase):
 
 
 class TestWireFields(unittest.TestCase):
+    def test_search_and_research_decode_grounded_evidence(self) -> None:
+        evidence = {
+            "query": "rust",
+            "generated_at": "2026-01-01T00:00:00Z",
+            "sources": [{"source_id": "s1", "timestamps": {"fetched_at": "today"}}],
+            "quotes": [{"source_id": "s1", "verified": True, "future": 1}],
+            "independence": {"clusters": [{"member_source_ids": ["s1"]}]},
+            "comparisons": [{"excerpts": [{"text": "claim"}]}],
+            "conflicts": [{"claim_a": {"text": "first"}, "claim_b": {"text": "second"}}],
+        }
+        for model in (SearchResponse, ResearchReport):
+            bundle = model.from_dict({"evidence": evidence}).evidence
+            self.assertEqual(bundle.query, "rust")
+            self.assertEqual(bundle.generated_at, evidence["generated_at"])
+            self.assertEqual(bundle.sources[0].source_id, "s1")
+            self.assertEqual(bundle.sources[0].timestamps.fetched_at, "today")
+            self.assertTrue(bundle.quotes[0].verified)
+            self.assertEqual(bundle.quotes[0].extra, {"future": 1})
+            self.assertEqual(bundle.independence.clusters[0].member_source_ids, ["s1"])
+            self.assertEqual(bundle.comparisons[0].excerpts[0].text, "claim")
+            self.assertEqual(bundle.conflicts[0].claim_a.text, "first")
+            self.assertEqual(bundle.conflicts[0].claim_b.text, "second")
+
     def test_server_field_named_extra_survives(self) -> None:
         result = SearchResult.from_dict(
             {"url": "https://example.com/x", "title": "X", "extra": {"kind": "server-field"}}
@@ -1064,6 +1220,23 @@ class TestSseLineSplitting(unittest.TestCase):
             list(_iter_sse_lines(_FakeBody(chunks))),
             ["event: a", "data: x", "data: y", ""],
         )
+
+    def test_sse_preserves_utf8_at_every_split_inside_multibyte_characters(self) -> None:
+        for character in ("é", "語", "🚀"):
+            encoded = character.encode("utf-8")
+            for index in range(1, len(encoded)):
+                with self.subTest(character=character, index=index):
+                    body = _FakeBody([
+                        b'event: query\ndata: {"query":"' + encoded[:index],
+                        encoded[index:] + b'"}\n\n',
+                    ])
+                    self.assertEqual(
+                        list(_parse_sse(body)),
+                        [{"event": "query", "data": {"query": character}}],
+                    )
+
+    def test_sse_flushes_incomplete_utf8_at_eof(self) -> None:
+        self.assertEqual(list(_iter_sse_lines(_FakeBody([b"data: \xf0\x9f"]))), ["data: �"])
 
     def test_oversized_line_is_rejected(self) -> None:
         fake = _FakeBody([b"data: " + b"x" * (SSE_MAX_LINE_CHARS + 1)])

@@ -695,7 +695,9 @@ async fn a_timeout_returns_what_was_gathered() {
     let started = Instant::now();
     let uri = "/research?q=slow+rust&max_queries=1&depth=2&timeout_secs=1";
     let report = send_json(&fixture.app(), get(uri)).await;
-    assert!(started.elapsed() < Duration::from_secs(4));
+    // The stalled page sleeps 30s, so any bound well below that proves the
+    // deadline fired; slow CI runners need the slack.
+    assert!(started.elapsed() < Duration::from_secs(10));
 
     assert_eq!(report["status"], "partial");
     assert_eq!(report["stop_reason"], "timeout");

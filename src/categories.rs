@@ -18,9 +18,7 @@ pub const SOCIAL_MEDIA: &str = "social media";
 /// Extra categories that are not shown as tabs but are used by engines.
 pub const REPOSITORIES: &str = "repositories";
 pub const PACKAGES: &str = "packages";
-pub const BLOGS: &str = "blogs";
 pub const QA: &str = "q&a";
-pub const SCIENTIFIC_PUBLICATIONS: &str = "scientific publications";
 pub const CODE: &str = "code";
 
 /// Categories rendered as tabs in the UI (SearXNG `categories_as_tabs`).

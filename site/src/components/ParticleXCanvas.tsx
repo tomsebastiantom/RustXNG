@@ -267,17 +267,16 @@ export function ParticleXCanvas() {
       '(prefers-reduced-motion: reduce)',
     ).matches;
 
-    let userGeo: UserGeo = guessGeoFromTimezone();
-    let graph = buildConvergenceGraph(userGeo);
+    // Visitor coordinates come from the local timezone only: the page makes no
+    // third-party request, so no IP geolocation service is contacted.
+    const userGeo: UserGeo = guessGeoFromTimezone();
+    const graph = buildConvergenceGraph(userGeo);
     const gatherWave: GatherPacket[] = [];
     let hubPulse = 0.65;
 
     const initialAngles = targetAnglesFor(userGeo.lat, userGeo.lon);
     let rotY = initialAngles.rotY;
     let rotX = initialAngles.rotX;
-    let desiredRotY: number | null = null;
-    let desiredRotX: number | null = null;
-    let userInteracted = false;
 
     let zoom = 1;
     let velY = 0;
@@ -293,40 +292,6 @@ export function ParticleXCanvas() {
     // Multi-touch pinch state.
     const activePointers = new Map<number, { x: number; y: number }>();
     let lastPinchDist: number | null = null;
-
-    // Resolve approximate visitor coordinates via CORS-enabled IP geolocation.
-    const abort = new AbortController();
-    const geoTimer = window.setTimeout(() => abort.abort(), 3500);
-    fetch('https://get.geojs.io/v1/ip/geo.json', { signal: abort.signal })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!data) return;
-        const lat = Number.parseFloat(data.latitude);
-        const lon = Number.parseFloat(data.longitude);
-        if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
-        const city =
-          typeof data.city === 'string' && data.city.trim()
-            ? data.city.trim()
-            : typeof data.region === 'string' && data.region.trim()
-              ? data.region.trim()
-              : typeof data.country === 'string' && data.country.trim()
-                ? data.country.trim()
-                : userGeo.city;
-        userGeo = { lat, lon, city };
-        graph = buildConvergenceGraph(userGeo);
-        hubPulse = 1;
-        if (!userInteracted) {
-          const next = targetAnglesFor(lat, lon);
-          desiredRotY = next.rotY;
-          desiredRotX = next.rotX;
-        }
-      })
-      .catch(() => {
-        // Keep timezone fallback when offline or blocked.
-      })
-      .finally(() => {
-        window.clearTimeout(geoTimer);
-      });
 
     let width = 0;
     let height = 0;
@@ -433,9 +398,6 @@ export function ParticleXCanvas() {
       }
 
       isDragging = true;
-      userInteracted = true;
-      desiredRotY = null;
-      desiredRotX = null;
       dragDistance = 0;
       lastPx = px;
       lastPy = py;
@@ -573,22 +535,10 @@ export function ParticleXCanvas() {
       zoom += (targetZoomRef.current - zoom) * 0.14;
 
       if (!isDragging) {
-        if (desiredRotY !== null && desiredRotX !== null) {
-          rotY += (desiredRotY - rotY) * 0.08;
-          rotX += (desiredRotX - rotX) * 0.08;
-          if (
-            Math.abs(desiredRotY - rotY) < 0.004 &&
-            Math.abs(desiredRotX - rotX) < 0.004
-          ) {
-            desiredRotY = null;
-            desiredRotX = null;
-          }
-        } else {
-          rotY += velY + (reduced ? 0 : (0.032 / Math.max(1, zoom)) * dt);
-          rotX = Math.max(-1.05, Math.min(1.05, rotX + velX));
-          velY *= 0.94;
-          velX *= 0.92;
-        }
+        rotY += velY + (reduced ? 0 : (0.032 / Math.max(1, zoom)) * dt);
+        rotX = Math.max(-1.05, Math.min(1.05, rotX + velX));
+        velY *= 0.94;
+        velX *= 0.92;
       }
 
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -956,8 +906,6 @@ export function ParticleXCanvas() {
     rafId = requestAnimationFrame(render);
 
     return () => {
-      abort.abort();
-      window.clearTimeout(geoTimer);
       cancelAnimationFrame(rafId);
       window.removeEventListener('resize', resize);
       canvas.removeEventListener('wheel', onWheel);

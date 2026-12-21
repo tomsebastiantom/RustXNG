@@ -121,10 +121,6 @@ impl Engine for AstrophysicsDataSystem {
     }
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 fn string_list(value: &serde_json::Value, key: &str) -> Vec<String> {
     let Some(entries) = json_path(value, key).and_then(|entry| entry.as_array()) else {
         return Vec::new();

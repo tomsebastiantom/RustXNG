@@ -1,0 +1,61 @@
+# Hardened systemd unit for RustXNG.
+#
+# Install:
+#   sudo install -m 0644 deploy/systemd/rustxng.service /etc/systemd/system/
+#   sudo install -d -m 0750 -o root -g root /etc/rustxng
+#   sudo install -m 0640 /path/to/settings.toml /etc/rustxng/settings.toml
+#   sudo systemctl daemon-reload && sudo systemctl enable --now rustxng
+#
+# The binary runs as a dynamic, unprivileged user; only /var/lib/rustxng is
+# writable (local index and crawl schedule). Point [search].local_index_path
+# in /etc/rustxng/settings.toml at /var/lib/rustxng/index-docs.
+
+[Unit]
+Description=RustXNG metasearch server
+Documentation=https://github.com/RustXNG/RustXNG/tree/main/docs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+LoadCredential=settings.toml:/etc/rustxng/settings.toml
+ExecStart=/usr/local/bin/rustxng --config %d/settings.toml --bind 127.0.0.1 --port 29483
+Environment=RUST_LOG=info
+
+# Dynamic, unprivileged runtime user; no lingering processes after stop.
+DynamicUser=yes
+StateDirectory=rustxng
+ReadWritePaths=/var/lib/rustxng
+
+# Hardening.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# Graceful shutdown: SIGTERM stops accepting new work and drains in-flight
+# requests within server.shutdown_grace.
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=5
+
+# Resource limits.
+MemoryMax=512M
+CPUQuota=200%
+TasksMax=512
+
+[Install]
+WantedBy=multi-user.target

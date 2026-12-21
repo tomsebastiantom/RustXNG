@@ -10,9 +10,6 @@
 //! also renders an hourly forecast), the timezone/locale specific formatting of
 //! Babel is replaced by a decimal comma for the locales that use one, and the
 //! answer is a single line instead of upstream's 'WeatherAnswer' structure.
-//!
-//! The Lead declares 'pub mod answerers;' in 'src/lib.rs' and gives the
-//! answerer an 'AnswerContext' with 'network: Some(searcher.network.clone())'.
 
 use std::time::Duration;
 

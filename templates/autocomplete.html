@@ -1,4 +1,3 @@
-{% if autocomplete != "none" && autocomplete != "" %}
 <script>
 (function () {
   var input = document.querySelector('input[name="q"]');
@@ -8,23 +7,37 @@
   input.setAttribute('list', list.id);
   document.body.appendChild(list);
   var controller = null;
+  var remoteEnabled = {% if autocomplete != "none" %}true{% else %}false{% endif %};
   input.addEventListener('input', function () {
+    if (controller) { controller.abort(); controller = null; }
+    list.replaceChildren();
     var query = input.value.trim();
-    if (query.length < {{ autocomplete_min }}) { list.innerHTML = ''; return; }
-    if (controller) { controller.abort(); }
-    controller = new AbortController();
-    fetch('/autocompleter?q=' + encodeURIComponent(query), { signal: controller.signal })
+    if (!query) { return; }
+    var lastTerm = query.split(/\s+/).pop();
+    var localOnly = /^[!:]/.test(lastTerm);
+    if (!localOnly && (!remoteEnabled || query.length < {{ autocomplete_min }})) { return; }
+    var request = new AbortController();
+    controller = request;
+    var url = '/autocompleter?q=' + encodeURIComponent(query);
+{% if autocomplete != "none" && autocomplete != "" %}
+    url += localOnly ? '&backend=none' : '&backend={{ autocomplete }}';
+{% else %}
+    if (localOnly) { url += '&backend=none'; }
+{% endif %}
+    fetch(url, { signal: request.signal })
       .then(function (response) { return response.json(); })
       .then(function (suggestions) {
-        list.innerHTML = '';
+        if (request.signal.aborted || !Array.isArray(suggestions)) { return; }
         suggestions.forEach(function (suggestion) {
           var option = document.createElement('option');
           option.value = suggestion;
           list.appendChild(option);
         });
       })
-      .catch(function () { /* suggestions are optional */ });
+      .catch(function () { /* suggestions are optional */ })
+      .finally(function () {
+        if (controller === request) { controller = null; }
+      });
   });
 })();
 </script>
-{% endif %}

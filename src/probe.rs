@@ -341,12 +341,7 @@ fn outcome_from_error(error: &str) -> (ProbeStatus, usize, Option<String>) {
 /// `status` is the HTTP status when a response arrived, `body` a short snippet of
 /// the response body, `error` the short error text (request, parse or engine
 /// construction) and `results` the number of parsed result items.
-pub fn classify(
-    status: Option<u16>,
-    body: &str,
-    error: Option<&str>,
-    results: usize,
-) -> ProbeStatus {
+fn classify(status: Option<u16>, body: &str, error: Option<&str>, results: usize) -> ProbeStatus {
     let error = error.unwrap_or_default().to_ascii_lowercase();
     if is_timeout(&error) {
         return ProbeStatus::Timeout;

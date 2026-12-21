@@ -213,10 +213,6 @@ fn time_range_suffix(range: TimeRange) -> String {
     format!("&min_upload_date={now}&max_upload_date={}", now - delta)
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://xng.sahen.site/sitemap.xml

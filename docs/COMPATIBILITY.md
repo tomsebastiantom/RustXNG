@@ -75,10 +75,10 @@ curl --fail --get 'http://127.0.0.1:29483/search' \
 
 ### ヘルスチェック（`GET /readyz`、上流にない）
 
-`/healthz` はプロセスの応答だけを返します。`/readyz` は構成された検索元の数（`engines`）とローカル索引の有無（`local_index`）を JSON で返し、どちらも無い構成では 503 になります。外部プロバイダーへは問い合わせないため、200 は「手元に検索手段がある」ことを示すだけで、上流の可用性は保証しません。
+`/healthz` はプロセスの応答だけを返します。`/readyz` は構成された検索元の数（`engines`）とローカル索引の有無（`local_index`）に加え、構成された各エンジンの稼働可否（`engine_status`）を JSON で返し、検索元がどちらも無い構成では 503 になります。外部プロバイダーへは問い合わせません。エンジンが休止中でも、構成上検索できるなら 200 のままです。200 は「手元に検索手段がある」ことを示すだけで、上流の可用性は保証しません。
 
 ```json
-{"ready": true, "engines": 34, "local_index": true, "reasons": []}
+{"ready": true, "engines": 35, "local_index": true, "reasons": [], "engine_status": [{"engine": "mwmbl", "available": true, "suspended": false, "resting": false, "circuit": "closed"}]}
 ```
 
 機械可読な API 仕様は [openapi.yaml](openapi.yaml) にあります（`tools/test_openapi.py` がコードとの不一致を検出します）。
@@ -87,20 +87,22 @@ curl --fail --get 'http://127.0.0.1:29483/search' \
 
 | 領域 | 差分 |
 | :--- | :--- |
-| **エンジンの網羅率** | 移植時の記録では上流352エントリ/226型の型対応を報告。**現行の同梱設定は273エントリ中35件が既定有効**。型の存在は実際の動作・許諾・結果一致を保証しない。内訳は [COVERAGE.md](COVERAGE.md) と [PROVIDERS.md](PROVIDERS.md) |
+| **エンジンの網羅率** | **現行の同梱設定は178エントリ中35件が既定有効**。型の存在は実際の動作・許諾・結果一致を保証しない。内訳は [COVERAGE.md](COVERAGE.md) と [PROVIDERS.md](PROVIDERS.md) |
 | **UI** | 単一テーマ（simple 相当）のみ。上流のテンプレート・テーマ資産とマークアップは非互換 |
 | **i18n** | ロケール一覧は 57（上流は 60）。UI の翻訳カタログは未提供（単一テンプレート） |
 | **`/stats`** | 表示形式が上流と異なる（HTML の内容・`/stats/errors` の形） |
-| **サブシステム** | プラグイン 11 / 上流 12、favicon は上流の resolver 方式ではない |
+| **サブシステム** | プラグイン 8 / 上流 12、favicon プロキシは未提供 |
 | **キャッシュ** | メモリ内（TTL + LRU）と Valkey / Redis の両方に対応 |
 | **botdetection** | 信頼プロキシの XFF 解決、IP 制限のスライディング窓、リンクトークン、429 応答 |
-| **DB 直結エンジン** | 11 種すべて実装済み（db-engines フィーチャー、既定で有効） |
+| **DB 直結エンジン** | PostgreSQL、MySQL、MariaDB、SQLite、MongoDB、Valkey はオプションの `db-engines` で利用可能。接続先の設定が必要 |
+
+未検証・未稼働のスクレイパーおよび接続不能な既定無効エントリを段階的に整理したため、旧版の独自設定で削除済みエンジンを指定している場合は取り除く必要があります。
 
 ## 検証の方法
 
 - 構文・統合ロジック・JSON/CSV の形: `cargo test --locked --all-targets`。テスト数は変更により変わるため、現行CIの結果を確認してください。
 - 上流との実測比較（速度・結果一致度）: [BENCHMARK.md](BENCHMARK.md) と `bench/compare.py`
-- エンジン網羅率: `python3 tools/coverage.py /path/to/searxng`
+- 現在の有効件数・監査状況: `python3 tools/provider_inventory.py`（`docs/providers.csv` を更新）
 - リクエストボディ: 64 KiB を超える POST（`/search`、`/preferences`）は 413 で拒否します（axum 既定の 2 MiB より厳しくしています）。`format=json` を指定していれば、ボディ超過やクエリ文字列の不正（例: `pageno=abc`）も `{"error": ...}` の JSON で返します。
 - 本文抽出: `cargo test --locked --test extraction`。`tests/fixtures/extraction/` の 30 ページ（すべて合成 HTML）と `manifest.json` が、各ページで残すべき文字列・残してはいけない文字列（ナビ、フッター、非表示要素）・最小文字数を宣言します。ネットワークは使いません。
 

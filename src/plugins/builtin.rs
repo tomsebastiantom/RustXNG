@@ -18,9 +18,6 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         Box::new(Calculator),
         Box::new(HashPlugin),
         Box::new(OaDoiRewrite),
-        Box::new(super::ahmia_filter::AhmiaFilter::new()),
-        Box::new(super::infinite_scroll::InfiniteScroll),
-        Box::new(super::tor_check::TorCheck),
         Box::new(super::unit_converter::UnitConverter),
     ]
 }

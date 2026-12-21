@@ -1,0 +1,60 @@
+# Production Compose stack for RustXNG.
+#
+# The container runs as the non-root `searxng` user (uid 10001) baked into the
+# image. Publish the container listener on host loopback for the reverse proxy.
+#
+# Prepare once before `docker compose up`:
+#
+#   cp settings.toml deploy/settings.toml   # then edit deploy/settings.toml
+#   install -d -o 10001 -g 10001 deploy/data  # writable index volume on the host
+#
+# In deploy/settings.toml point the local index at the writable volume:
+#
+#   [search]
+#   local_index_path = "/var/lib/rustxng/index-docs"
+#
+# Internet-facing instances need the settings listed in deploy/README.md.
+
+services:
+  rustxng:
+    # Pin a release, never `latest`. Digest form: ghcr.io/rustxng/rustxng@sha256:<digest>
+    # Release candidates use their version tag, e.g. :1.0.0-rc.4
+    image: ghcr.io/rustxng/rustxng:1.0.0
+    container_name: rustxng
+    restart: unless-stopped
+    user: "10001:10001"
+    ports:
+      - "127.0.0.1:29483:29483"
+    command: ["--bind", "0.0.0.0", "--port", "29483"]
+    volumes:
+      # Read-only settings mount; the server never writes its config.
+      - ./settings.toml:/app/settings.toml:ro
+      # Persistent local index and crawl schedule.
+      - ./data:/var/lib/rustxng
+      # Probe helper used by the healthcheck.
+      - ./healthcheck.sh:/usr/local/bin/healthcheck.sh:ro
+    environment:
+      SEARXNG_SETTINGS_PATH: /app/settings.toml
+      RUST_LOG: info
+    healthcheck:
+      # /healthz must answer 200; /readyz must answer (200 ready, 503 not ready).
+      test: ["CMD", "/usr/local/bin/healthcheck.sh"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 512M
+        reservations:
+          cpus: "0.25"
+          memory: 128M

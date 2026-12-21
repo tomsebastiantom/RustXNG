@@ -9,10 +9,17 @@ from .client import (
     RustXNGTimeoutError,
 )
 from .types import (
-    CrawledPage,
+    BudgetUsage,
+    ClaimExcerpt,
     CrawlReport,
+    CrawledPage,
     EvidenceBundle,
+    EngineReadiness,
+    EvidenceConflict,
     ExtractReport,
+    GroundedSource,
+    IndependenceReport,
+    LocatedQuote,
     MapReport,
     MappedUrl,
     Readiness,
@@ -24,18 +31,28 @@ from .types import (
     ScrapeResult,
     SearchResponse,
     SearchResult,
+    SourceCluster,
+    SourceTimestamps,
     SuspendedEngine,
+    TopicComparison,
 )
 
-__version__ = "0.70.1"  # x-release-please-version
+__version__ = "1.2.0"  # x-release-please-version
 
 __all__ = [
     "DEFAULT_BASE_URL",
     "DEFAULT_TIMEOUT",
-    "CrawledPage",
+    "BudgetUsage",
+    "ClaimExcerpt",
     "CrawlReport",
+    "CrawledPage",
     "EvidenceBundle",
+    "EngineReadiness",
+    "EvidenceConflict",
     "ExtractReport",
+    "GroundedSource",
+    "IndependenceReport",
+    "LocatedQuote",
     "MapReport",
     "MappedUrl",
     "Readiness",
@@ -51,5 +68,8 @@ __all__ = [
     "ScrapeResult",
     "SearchResponse",
     "SearchResult",
+    "SourceCluster",
+    "SourceTimestamps",
     "SuspendedEngine",
+    "TopicComparison",
 ]

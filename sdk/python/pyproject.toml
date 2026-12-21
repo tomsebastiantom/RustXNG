@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rustxng"
-version = "0.70.1"
+version = "1.2.0"
 description = "Zero-dependency Python client for the RustXNG HTTP API"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -19,6 +19,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Typing :: Typed",
     "Topic :: Internet :: WWW/HTTP :: Indexing/Search",
 ]
 # Deliberately empty: the client is stdlib-only so it can be dropped into any
@@ -27,3 +28,6 @@ dependencies = []
 
 [tool.setuptools]
 packages = ["rustxng"]
+
+[tool.setuptools.package-data]
+rustxng = ["py.typed"]

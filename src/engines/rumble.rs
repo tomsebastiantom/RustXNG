@@ -117,10 +117,6 @@ impl Engine for Rumble {
     }
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 /// Upstream calls datetime.fromisoformat and keeps the offset of the value.
 fn fixed_date(value: &str) -> String {
     if let Ok(date) = chrono::DateTime::parse_from_rfc3339(value) {

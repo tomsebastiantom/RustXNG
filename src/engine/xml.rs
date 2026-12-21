@@ -22,6 +22,10 @@
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
+/// Deepest element nesting accepted. Tree walks and drops recurse, so the
+/// bound is what keeps a hostile feed from overflowing the stack.
+pub const MAX_XML_DEPTH: usize = 128;
+
 /// One element of the XML tree.
 #[derive(Debug, Clone)]
 pub struct XmlElement {
@@ -33,9 +37,36 @@ pub struct XmlElement {
     pub text: String,
     /// Child elements.
     pub children: Vec<XmlElement>,
+    /// Byte offset in `text` at which each child occurred.
+    child_offsets: Vec<usize>,
 }
 
 impl XmlElement {
+    /// The text of the element and its descendants in document order.
+    ///
+    /// Fragments are joined with spaces, like the HTML extraction joins them.
+    pub fn full_text(&self) -> String {
+        let mut out = String::new();
+        self.push_text(&mut out);
+        out
+    }
+
+    fn push_text(&self, out: &mut String) {
+        fn push(out: &mut String, fragment: &str) {
+            if !fragment.trim().is_empty() {
+                out.push_str(fragment);
+                out.push(' ');
+            }
+        }
+        let mut start = 0;
+        for (child, &offset) in self.children.iter().zip(&self.child_offsets) {
+            push(out, &self.text[start..offset]);
+            start = offset;
+            child.push_text(out);
+        }
+        push(out, &self.text[start..]);
+    }
+
     /// Attribute lookup by qualified name, then by local name.
     pub fn attr(&self, name: &str) -> Option<&str> {
         if let Some((_, value)) = self.attributes.iter().find(|(key, _)| key == name) {
@@ -85,78 +116,96 @@ pub struct XmlDocument {
 }
 
 impl XmlDocument {
-    /// Parse an XML/RDF document into a tree.
-    ///
-    /// Returns `None` when the input is not well-formed XML, so the caller can
-    /// fall back to the HTML parser instead of silently producing empty results.
+    /// [`parse`], with `None` for input the caller should read as HTML.
     pub fn parse(body: &str) -> Option<Self> {
-        let mut reader = Reader::from_str(body);
-        reader.config_mut().trim_text(false);
-        reader.config_mut().check_end_names = true;
-
-        let mut roots: Vec<XmlElement> = Vec::new();
-        // Open element stack; the last entry is the current parent.
-        let mut stack: Vec<XmlElement> = Vec::new();
-
-        loop {
-            match reader.read_event() {
-                Ok(Event::Start(start)) => {
-                    stack.push(element_from_start(&start)?);
-                }
-                Ok(Event::Empty(start)) => {
-                    push_element(&mut stack, &mut roots, element_from_start(&start)?);
-                }
-                Ok(Event::End(_)) => {
-                    let finished = stack.pop()?;
-                    push_element(&mut stack, &mut roots, finished);
-                }
-                Ok(Event::Text(text)) => {
-                    if let Some(current) = stack.last_mut() {
-                        current
-                            .text
-                            .push_str(&text.xml_content(quick_xml::XmlVersion::Explicit1_0));
-                    }
-                }
-                Ok(Event::CData(data)) => {
-                    if let Some(current) = stack.last_mut() {
-                        current.text.push_str(&data.into_inner());
-                    }
-                }
-                // Entity references arrive as their own event in 0.38; resolve
-                // the predefined ones and decode numeric character references.
-                Ok(Event::GeneralRef(reference)) => {
-                    if let Some(current) = stack.last_mut() {
-                        if let Ok(Some(character)) = reference.resolve_char_ref() {
-                            current.text.push(character);
-                        } else if let Some(value) =
-                            quick_xml::escape::resolve_predefined_entity(&reference)
-                        {
-                            current.text.push_str(value);
-                        }
-                    }
-                }
-                // Declarations, comments, PIs and DOCTYPE carry no results.
-                Ok(Event::Decl(_))
-                | Ok(Event::Comment(_))
-                | Ok(Event::PI(_))
-                | Ok(Event::DocType(_)) => {}
-                Ok(Event::Eof) => break,
-                Err(_) => return None,
-            }
-        }
-
-        // An unbalanced document is not XML; let the caller fall back to HTML.
-        if !stack.is_empty() || roots.is_empty() {
-            return None;
-        }
-        Some(Self { roots })
+        parse(body).ok()
     }
+}
+
+/// Parses an XML/RDF document into a tree.
+///
+/// Fails when the input is not well-formed or nests deeper than
+/// [`MAX_XML_DEPTH`].
+pub fn parse(body: &str) -> Result<XmlDocument, String> {
+    let mut reader = Reader::from_str(body);
+    reader.config_mut().trim_text(false);
+    reader.config_mut().check_end_names = true;
+
+    let mut roots: Vec<XmlElement> = Vec::new();
+    // Open element stack; the last entry is the current parent.
+    let mut stack: Vec<XmlElement> = Vec::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(start)) => {
+                if stack.len() >= MAX_XML_DEPTH {
+                    return Err(too_deep());
+                }
+                stack.push(element_from_start(&start)?);
+            }
+            Ok(Event::Empty(start)) => {
+                if stack.len() >= MAX_XML_DEPTH {
+                    return Err(too_deep());
+                }
+                push_element(&mut stack, &mut roots, element_from_start(&start)?);
+            }
+            Ok(Event::End(_)) => {
+                let finished = stack.pop().ok_or("unexpected XML end tag")?;
+                push_element(&mut stack, &mut roots, finished);
+            }
+            Ok(Event::Text(text)) => {
+                if let Some(current) = stack.last_mut() {
+                    current
+                        .text
+                        .push_str(&text.xml_content(quick_xml::XmlVersion::Explicit1_0));
+                }
+            }
+            Ok(Event::CData(data)) => {
+                if let Some(current) = stack.last_mut() {
+                    current.text.push_str(&data.into_inner());
+                }
+            }
+            // Entity references arrive as their own event in 0.38; resolve
+            // the predefined ones and decode numeric character references.
+            Ok(Event::GeneralRef(reference)) => {
+                if let Some(current) = stack.last_mut() {
+                    if let Ok(Some(character)) = reference.resolve_char_ref() {
+                        current.text.push(character);
+                    } else if let Some(value) =
+                        quick_xml::escape::resolve_predefined_entity(&reference)
+                    {
+                        current.text.push_str(value);
+                    }
+                }
+            }
+            // Declarations, comments, PIs and DOCTYPE carry no results.
+            Ok(Event::Decl(_))
+            | Ok(Event::Comment(_))
+            | Ok(Event::PI(_))
+            | Ok(Event::DocType(_)) => {}
+            Ok(Event::Eof) => break,
+            Err(error) => return Err(format!("invalid XML: {error}")),
+        }
+    }
+
+    // An unbalanced document is not XML; let the caller fall back to HTML.
+    if !stack.is_empty() || roots.is_empty() {
+        return Err("invalid XML: the document is not complete".to_string());
+    }
+    Ok(XmlDocument { roots })
+}
+
+fn too_deep() -> String {
+    format!("XML nests deeper than {MAX_XML_DEPTH} levels")
 }
 
 /// Attach a finished element to its parent, or to the root list.
 fn push_element(stack: &mut [XmlElement], roots: &mut Vec<XmlElement>, element: XmlElement) {
     match stack.last_mut() {
-        Some(parent) => parent.children.push(element),
+        Some(parent) => {
+            parent.child_offsets.push(parent.text.len());
+            parent.children.push(element);
+        }
         None => roots.push(element),
     }
 }
@@ -164,24 +213,25 @@ fn push_element(stack: &mut [XmlElement], roots: &mut Vec<XmlElement>, element: 
 /// Build an element, its name and its attributes from a start/empty tag.
 ///
 /// A malformed tag (bad UTF-8, bad entity) makes the whole document non-XML;
-/// that is reported as `None` so the caller can fall back to HTML.
-fn element_from_start(start: &quick_xml::events::BytesStart<'_>) -> Option<XmlElement> {
+/// that is reported as an error so the caller can fall back to HTML.
+fn element_from_start(start: &quick_xml::events::BytesStart<'_>) -> Result<XmlElement, String> {
     let name = start.name().as_ref().to_string();
     let mut attributes = Vec::new();
     for attribute in start.attributes() {
-        let attribute = attribute.ok()?;
+        let attribute = attribute.map_err(|error| error.to_string())?;
         let key = attribute.key.as_ref().to_string();
         let value = attribute
             .normalized_value(quick_xml::XmlVersion::Explicit1_0)
-            .ok()?
+            .map_err(|error| error.to_string())?
             .into_owned();
         attributes.push((key, value));
     }
-    Some(XmlElement {
+    Ok(XmlElement {
         name,
         attributes,
         text: String::new(),
         children: Vec::new(),
+        child_offsets: Vec::new(),
     })
 }
 

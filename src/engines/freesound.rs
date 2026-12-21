@@ -58,10 +58,6 @@ impl Freesound {
     }
 }
 
-fn is_http(url: &str) -> bool {
-    url.starts_with("https://") || url.starts_with("http://")
-}
-
 /// The created timestamp of a sound as ISO 8601, empty when unparsable.
 fn iso_date(value: &str) -> String {
     let value = value.trim();
@@ -121,14 +117,14 @@ impl Engine for Freesound {
         for item in items {
             let url = json_str(item, "url");
             let title = json_str(item, "name");
-            if url.is_empty() || title.is_empty() || !is_http(&url) {
+            if url.is_empty() || title.is_empty() || !is_http_url(&url) {
                 continue;
             }
             let download = json_str(item, "download");
             let mut builder = ResultBuilder::new(url, title)
                 .content(short_description(&json_str(item, "description")))
                 .published_date(iso_date(&json_str(item, "created")));
-            if is_http(&download) {
+            if is_http_url(&download) {
                 builder = builder.metadata("audio_src", download);
             }
             results.push(builder.build());

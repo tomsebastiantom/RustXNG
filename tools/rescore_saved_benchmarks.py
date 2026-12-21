@@ -35,7 +35,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    gold_path = ROOT / "bench/quality-questions.json"
+    gold_path = ROOT / "bench/quality-questions-100.json"
     golds = {row["id"]: row["gold"] for row in json.loads(gold_path.read_text(encoding="utf-8"))["queries"]}
     archives = []
     for path in sorted((ROOT / "bench").glob("*.json")):

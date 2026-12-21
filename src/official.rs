@@ -148,36 +148,96 @@ impl Kind {
 /// The kinds a query asks for, most wanted first. The official website is
 /// always included; a repository or paper only when the query names one.
 pub fn kinds_for(query: &str) -> Vec<Kind> {
-    let words: Vec<String> = query
-        .to_lowercase()
-        .split(|c: char| c.is_whitespace() || c == ',')
-        .map(str::to_string)
-        .collect();
-    let has = |names: &[&str]| words.iter().any(|word| names.contains(&word.as_str()));
+    let lower = query.to_lowercase();
+    // Use ASCII-only word boundaries so Japanese/Korean compounds like "tokioのgithub" match.
+    let has_ascii = |name: &str| {
+        let mut from = 0;
+        while let Some(offset) = lower[from..].find(name) {
+            let start = from + offset;
+            let end = start + name.len();
+            let left_ok = lower[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+            let right_ok = lower[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+            if left_ok && right_ok {
+                return true;
+            }
+            from = end;
+        }
+        false
+    };
+    let has_sub = |names: &[&str]| names.iter().any(|name| lower.contains(name));
     let mut kinds = Vec::new();
-    if has(&[
+    if [
         "github",
         "gitlab",
         "codeberg",
         "repo",
         "repository",
         "source",
-    ]) {
+    ]
+    .into_iter()
+    .any(has_ascii)
+        || has_sub(&["リポジトリ", "ソースコード", "깃허브", "저장소"])
+    {
         kinds.push(Kind::Repository);
     }
-    if has(&["arxiv", "paper", "論文"]) {
+    if ["arxiv", "paper"].into_iter().any(has_ascii) || has_sub(&["論文", "논문"]) {
         kinds.push(Kind::Paper);
     }
     kinds.push(Kind::Site);
     kinds
 }
 
-/// The SPARQL query mapping articles to the wanted links of their items.
-pub fn sparql(articles: &[Article], kinds: &[Kind]) -> String {
-    let values: Vec<String> = articles
-        .iter()
-        .map(|article| format!("<{}>", article_iri(article)))
-        .collect();
+/// The Wikidata QID (`Q123...`) behind a Wikidata entity URL.
+pub fn entity_id_of(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host != "www.wikidata.org" && host != "wikidata.org" {
+        return None;
+    }
+    let path = parsed.path();
+    let id = path
+        .strip_prefix("/wiki/")
+        .or_else(|| path.strip_prefix("/entity/"))?;
+    let digits = id.strip_prefix('Q')?;
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| id.to_string())
+}
+
+/// An entity target for Wikidata official-site lookup: either a Wikipedia
+/// article (resolved via `schema:about`) or a direct Wikidata QID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Article(Article),
+    Entity { id: String, label: String },
+}
+
+impl Target {
+    fn iri(&self) -> String {
+        match self {
+            Self::Article(article) => article_iri(article),
+            Self::Entity { id, .. } => format!("http://www.wikidata.org/entity/{id}"),
+        }
+    }
+
+    fn label(&self) -> &str {
+        match self {
+            Self::Article(article) => &article.title,
+            Self::Entity { label, .. } => label,
+        }
+    }
+
+    fn is_entity(&self) -> bool {
+        matches!(self, Self::Entity { .. })
+    }
+}
+
+/// The SPARQL query mapping articles and/or Wikidata QIDs to their wanted links.
+fn sparql_for_targets(targets: &[Target], kinds: &[Kind]) -> String {
     let branches: Vec<String> = kinds
         .iter()
         .map(|kind| {
@@ -188,21 +248,44 @@ pub fn sparql(articles: &[Article], kinds: &[Kind]) -> String {
             )
         })
         .collect();
+    let articles: Vec<String> = targets
+        .iter()
+        .filter(|t| !t.is_entity())
+        .map(|t| format!("<{}>", t.iri()))
+        .collect();
+    let entities: Vec<String> = targets
+        .iter()
+        .filter(|t| t.is_entity())
+        .map(|t| format!("<{}>", t.iri()))
+        .collect();
+    let selector = match (articles.is_empty(), entities.is_empty()) {
+        (false, true) => format!(
+            "VALUES ?article {{ {} }} ?article schema:about ?item .",
+            articles.join(" ")
+        ),
+        (true, false) => format!(
+            "VALUES ?item {{ {} }} BIND(?item AS ?article) .",
+            entities.join(" ")
+        ),
+        _ => format!(
+            "{{ VALUES ?article {{ {} }} ?article schema:about ?item . }} UNION \
+             {{ VALUES ?item {{ {} }} BIND(?item AS ?article) . }}",
+            articles.join(" "),
+            entities.join(" ")
+        ),
+    };
     format!(
-        "SELECT ?article ?kind ?value WHERE {{ VALUES ?article {{ {} }} \
-         ?article schema:about ?item . {} }} LIMIT 60",
-        values.join(" "),
+        "SELECT ?article ?kind ?value WHERE {{ {selector} {} }} ORDER BY ?article ?kind ?value LIMIT 60",
         branches.join(" UNION ")
     )
 }
 
-/// Parse the SPARQL answer into (article, kind, url): for every article in
-/// order, one link per wanted kind (kinds in the order given), no URL twice.
-pub fn parse(
+/// Parse a SPARQL answer into `(target_index, kind, url)` in kind then target order.
+pub fn parse_targets(
     json: &serde_json::Value,
-    articles: &[Article],
+    targets: &[Target],
     kinds: &[Kind],
-) -> Vec<(Article, Kind, String)> {
+) -> Vec<(usize, Kind, String)> {
     let Some(rows) = json
         .pointer("/results/bindings")
         .and_then(|value| value.as_array())
@@ -214,12 +297,14 @@ pub fn parse(
             .and_then(|value| value.as_str())
             .map(str::to_string)
     };
-    let mut found: Vec<(Article, Kind, String)> = Vec::new();
+    let mut found: Vec<(usize, Kind, String)> = Vec::new();
     for kind in kinds {
-        for article in articles {
-            let iri = article_iri(article);
+        for (index, target) in targets.iter().enumerate() {
+            let iri = target.iri();
+            let https_iri = iri.replace("http://", "https://");
             let url = rows.iter().find_map(|row| {
-                if field(row, "article").as_deref() != Some(iri.as_str())
+                let row_article = field(row, "article")?;
+                if (row_article != iri && row_article != https_iri)
                     || field(row, "kind").as_deref() != Some(kind.tag())
                 {
                     return None;
@@ -230,31 +315,40 @@ pub fn parse(
             if found.iter().any(|(_, _, known)| *known == url) {
                 continue;
             }
-            found.push((article.clone(), *kind, url));
+            found.push((index, *kind, url));
         }
     }
     found
 }
 
-/// Look up the wanted links of `articles` (best first). Any failure or a
-/// slow endpoint yields nothing: this only ever adds results.
-///
-pub async fn lookup(
-    network: &Network,
+/// The SPARQL query mapping articles to the wanted links of their items.
+#[cfg(test)]
+fn sparql(articles: &[Article], kinds: &[Kind]) -> String {
+    let targets: Vec<Target> = articles.iter().cloned().map(Target::Article).collect();
+    sparql_for_targets(&targets, kinds)
+}
+
+/// Parse the SPARQL answer into (article, kind, url): for every article in
+/// order, one link per wanted kind (kinds in the order given), no URL twice.
+pub fn parse(
+    json: &serde_json::Value,
     articles: &[Article],
     kinds: &[Kind],
-    timeout: Duration,
-) -> Vec<SearchResult> {
-    lookup_inner(network, None, None, articles, kinds, timeout, "").await
+) -> Vec<(Article, Kind, String)> {
+    let targets: Vec<Target> = articles.iter().cloned().map(Target::Article).collect();
+    parse_targets(json, &targets, kinds)
+        .into_iter()
+        .map(|(index, kind, url)| (articles[index].clone(), kind, url))
+        .collect()
 }
 
 /// Reuse the search cache and validate optional localized entry points through
 /// the public-page reader (including DNS, redirects and robots.txt).
-pub(crate) async fn lookup_cached(
+pub(crate) async fn lookup_targets_cached(
     network: &Network,
     cache: &crate::cache::Cache,
     reader: &crate::fetch::PageReader,
-    articles: &[Article],
+    targets: &[Target],
     kinds: &[Kind],
     timeout: Duration,
     locale: &str,
@@ -263,7 +357,7 @@ pub(crate) async fn lookup_cached(
         network,
         Some(cache),
         Some(reader),
-        articles,
+        targets,
         kinds,
         timeout,
         locale,
@@ -275,16 +369,16 @@ async fn lookup_inner(
     network: &Network,
     cache: Option<&crate::cache::Cache>,
     reader: Option<&crate::fetch::PageReader>,
-    articles: &[Article],
+    targets: &[Target],
     kinds: &[Kind],
     timeout: Duration,
     locale: &str,
 ) -> Vec<SearchResult> {
     let started = std::time::Instant::now();
-    if articles.is_empty() || kinds.is_empty() || timeout.is_zero() {
+    if targets.is_empty() || kinds.is_empty() || timeout.is_zero() {
         return Vec::new();
     }
-    let query = sparql(articles, kinds);
+    let query = sparql_for_targets(targets, kinds);
     let url = format!(
         "{ENDPOINT}?format=json&query={}",
         crate::engine::util::encode(&query)
@@ -309,13 +403,13 @@ async fn lookup_inner(
         .next()
         .unwrap_or_default()
         .to_string();
-    let found = parse(&json, articles, kinds);
+    let found = parse_targets(&json, targets, kinds);
     let mut results = Vec::new();
     // Probe only the first (most relevant) official site, and only a bare
     // root: a deep path has its own language routing.
     let mut probe: Option<(usize, String)> = None;
-    for (index, (article, kind, url)) in found.iter().enumerate() {
-        let (title, content) = kind.label(&article.title);
+    for (index, (target_idx, kind, url)) in found.iter().enumerate() {
+        let (title, content) = kind.label(targets[*target_idx].label());
         let mut result = SearchResult::new(url.clone(), title);
         result.content = content;
         results.push(result);
@@ -334,8 +428,8 @@ async fn lookup_inner(
         if let Some(reader) = reader.filter(|reader| reader.is_direct())
             && reachable(reader, &variant, &language, remaining.min(PROBE_TIMEOUT)).await
         {
-            let (article, kind, _) = &found[index];
-            let (title, content) = kind.label(&article.title);
+            let (target_idx, kind, _) = &found[index];
+            let (title, content) = kind.label(targets[*target_idx].label());
             let mut result = SearchResult::new(variant, title);
             result.content = format!("{content} ({language} entry point)");
             results.push(result);
@@ -512,5 +606,68 @@ mod tests {
             kinds_for("attention is all you need arxiv"),
             vec![Kind::Paper, Kind::Site]
         );
+    }
+
+    #[test]
+    fn entity_ids_are_parsed_from_wikidata_urls() {
+        assert_eq!(
+            entity_id_of("https://www.wikidata.org/wiki/Q10185"),
+            Some("Q10185".into())
+        );
+        assert_eq!(
+            entity_id_of("https://wikidata.org/entity/Q42"),
+            Some("Q42".into())
+        );
+        assert!(entity_id_of("https://www.wikidata.org/wiki/Property:P856").is_none());
+        assert!(entity_id_of("https://en.wikipedia.org/wiki/Q42").is_none());
+    }
+
+    #[test]
+    fn sparql_and_parse_support_direct_wikidata_entities() {
+        let targets = vec![
+            Target::Article(Article {
+                language: "ja".into(),
+                title: "気象庁".into(),
+            }),
+            Target::Entity {
+                id: "Q12345".into(),
+                label: "Example Corp".into(),
+            },
+        ];
+        let query = sparql_for_targets(&targets, &[Kind::Site]);
+        assert!(query.contains("<https://ja.wikipedia.org/wiki/%E6%B0%97%E8%B1%A1%E5%BA%81>"));
+        assert!(query.contains("<http://www.wikidata.org/entity/Q12345>"));
+        assert!(query.contains("BIND(?item AS ?article)"));
+        assert!(query.contains("ORDER BY ?article ?kind ?value LIMIT 60"));
+        let json = serde_json::json!({"results": {"bindings": [
+            {
+                "article": {"value": "https://www.wikidata.org/entity/Q12345"},
+                "kind": {"value": "site"},
+                "value": {"value": "https://example.co.jp/"}
+            }
+        ]}});
+        let found = parse_targets(&json, &targets, &[Kind::Site]);
+        assert_eq!(
+            found,
+            vec![(1, Kind::Site, "https://example.co.jp/".into())]
+        );
+    }
+
+    #[test]
+    fn kinds_for_matches_cjk_and_compound_repository_terms() {
+        assert_eq!(
+            kinds_for("tokioのgithub"),
+            vec![Kind::Repository, Kind::Site]
+        );
+        assert_eq!(
+            kinds_for("Rustソースコード"),
+            vec![Kind::Repository, Kind::Site]
+        );
+        assert_eq!(
+            kinds_for("러스트 저장소"),
+            vec![Kind::Repository, Kind::Site]
+        );
+        assert_eq!(kinds_for("Transformer論文"), vec![Kind::Paper, Kind::Site]);
+        assert_eq!(kinds_for("rust official site"), vec![Kind::Site]);
     }
 }

@@ -167,10 +167,6 @@ impl Engine for YandexApi {
     }
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 /// The text of the first child element (namespaced tags included).
 fn xml_element(block: &str, name: &str) -> String {
     let open = format!("<{name}");

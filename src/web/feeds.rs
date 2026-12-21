@@ -507,7 +507,11 @@ fn csv_field(value: &str) -> String {
 pub fn rss_response(state: &AppState, response: &SearchResponse, raw_query: &str) -> Response {
     let base = state.base_url();
     let instance = &state.settings().general.instance_name;
-    let search_url = format!("{base}/search?q={}", encode(raw_query));
+    let search_url = format!(
+        "{}/search?q={}",
+        base.trim_end_matches('/'),
+        encode(raw_query)
+    );
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\" xmlns:opensearch=\"http://a9.com/-/spec/opensearch/1.1/\">\n<channel>\n",
     );
@@ -518,10 +522,15 @@ pub fn rss_response(state: &AppState, response: &SearchResponse, raw_query: &str
         escape(raw_query),
         escape(instance)
     ));
+    let items_per_page = response.results.len();
+    let start_index = (response.pageno.saturating_sub(1) as usize)
+        .saturating_mul(items_per_page)
+        .saturating_add(1);
     xml.push_str(&format!(
-        "<opensearch:totalResults>{}</opensearch:totalResults>\n<opensearch:startIndex>1</opensearch:startIndex>\n<opensearch:itemsPerPage>{}</opensearch:itemsPerPage>\n",
+        "<opensearch:totalResults>{}</opensearch:totalResults>\n<opensearch:startIndex>{}</opensearch:startIndex>\n<opensearch:itemsPerPage>{}</opensearch:itemsPerPage>\n",
         response.number_of_results,
-        response.results.len()
+        start_index,
+        items_per_page
     ));
     for result in &response.results {
         xml.push_str("<item>\n");
@@ -561,7 +570,7 @@ pub fn opensearch_response(state: &AppState) -> Response {
                 .collect::<String>()
         ),
         name = escape(instance),
-        base = escape(&base),
+        base = escape(base.trim_end_matches('/')),
     );
     (
         [(
@@ -586,6 +595,36 @@ pub fn escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn opensearch_links_and_rss_pagination_use_the_configured_base() {
+        let settings =
+            crate::settings::Settings::load_profile(None, crate::settings::Profile::Clean).unwrap();
+        let mut state = AppState::new(crate::aggregator::Searcher::new(settings).unwrap());
+        state.base_url = Some("https://example.org/prefix/".into());
+        let query = crate::query::Query::parse("a & b", &state.searcher.registry, &[]);
+        let mut response = SearchResponse::new(&query);
+        response.pageno = 3;
+        response.results = vec![
+            crate::results::SearchResult::new("https://example.net/a", "First"),
+            crate::results::SearchResult::new("https://example.net/b", "Second"),
+        ];
+
+        let rss = axum::body::to_bytes(rss_response(&state, &response, "a & b").into_body(), 4096)
+            .await
+            .unwrap();
+        let rss = std::str::from_utf8(&rss).unwrap();
+        assert!(rss.contains("https://example.org/prefix/search?q=a%20%26%20b"));
+        assert!(rss.contains("<opensearch:startIndex>5</opensearch:startIndex>"));
+        assert!(rss.contains("<opensearch:itemsPerPage>2</opensearch:itemsPerPage>"));
+
+        let os = axum::body::to_bytes(opensearch_response(&state).into_body(), 4096)
+            .await
+            .unwrap();
+        let os = std::str::from_utf8(&os).unwrap();
+        assert!(os.contains("https://example.org/prefix/search?q={searchTerms}"));
+        assert!(os.contains("https://example.org/prefix/autocompleter?q={searchTerms}"));
+    }
 
     #[test]
     fn both_json_forms_report_raw_content_truncation() {

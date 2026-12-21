@@ -7,7 +7,7 @@ import re
 import subprocess
 import tomllib
 
-from release_tools import version
+from release_tools import is_prerelease, version
 
 
 def plan(current, manifest, releases, tag_exists, created=False, tag="", sha=""):
@@ -29,8 +29,9 @@ def plan(current, manifest, releases, tag_exists, created=False, tag="", sha="")
             if not re.fullmatch(r'[0-9a-f]{40}', sha):
                 raise ValueError('draft target must be an exact source commit')
         else:
+            expect_prerelease = is_prerelease(wanted)
             published = [r for r in releases if r.get('tag_name') == wanted
-                         and not r.get('draft') and not r.get('prerelease')]
+                         and not r.get('draft') and bool(r.get('prerelease')) == expect_prerelease]
             if len(published) != 1 or not tag_exists:
                 raise ValueError('current version has no published release/tag; refuse to replay history')
     publishing = bool(tag and sha)

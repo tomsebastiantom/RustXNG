@@ -12,7 +12,7 @@ the patched version for
 This is a dependency remediation, not a finding that RustXNG invokes the affected
 `KeyValueMap` serializer with attacker-controlled empty entries.
 
-The [new RustSec snapshot](audit/2026-11-03/dependencies-mysql28.json) has no
+The [2026-11-03 RustSec snapshot](https://github.com/RustXNG/RustXNG/blob/2e84f42a6ec7ab9bbb45f65b60adb735bd8073c4/docs/audit/2026-11-03/dependencies-mysql28.json) has no
 vulnerabilities or unsoundness warnings. At that snapshot, three maintenance
 warnings remained: `basic-toml`, `fxhash` and `unsafe-libyaml`. Issue #79 removes
 them by disabling Askama's unused config feature, upgrading scraper, and moving
@@ -29,7 +29,7 @@ To run the database test locally, create an isolated database named `rustxng_tes
 with fixture user `rustxng` and password `fixture-password` on loopback, then run:
 
 ```bash
-MYSQL_TEST_PORT=3306 cargo test --locked --test mysql -- --ignored
+MYSQL_TEST_PORT=3306 cargo test --locked --features db-engines --test mysql -- --ignored
 ```
 
 The test creates and drops a table. Use a disposable database, not an existing application database.

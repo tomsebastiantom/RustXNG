@@ -831,6 +831,11 @@ async fn readyz_reports_whether_the_instance_can_search() {
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(json["ready"], true, "{body}");
     assert_eq!(json["engines"], 1);
+    let engine_status = json["engine_status"].as_array().expect("engine_status");
+    assert_eq!(engine_status.len(), 1, "{body}");
+    assert_eq!(engine_status[0]["engine"], "mwmbl", "{body}");
+    assert_eq!(engine_status[0]["available"], true, "{body}");
+    assert_eq!(engine_status[0]["circuit"], "closed", "{body}");
 
     // The process answers, but no source can return a result.
     let mut settings = settings_for("http://127.0.0.1:1");
@@ -843,6 +848,7 @@ async fn readyz_reports_whether_the_instance_can_search() {
     assert_eq!(json["engines"], 0);
     assert_eq!(json["local_index"], false);
     assert_eq!(json["reasons"].as_array().unwrap().len(), 2, "{body}");
+    assert_eq!(json["engine_status"], serde_json::json!([]), "{body}");
 
     // /healthz keeps reporting only the process.
     let (status, body, _) = get_uri(&empty, "/healthz").await;
@@ -884,11 +890,91 @@ async fn media_proxies_share_the_rate_limiter() {
         body.contains("too many requests"),
         "unexpected body: {body}"
     );
+}
 
-    // The favicon proxy counts in the same bucket.
-    let favicon = "/favicon_proxy?url=https%3A%2F%2Fexample.com";
-    let (status, _, _) = get_uri(&app, favicon).await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+#[tokio::test]
+async fn html_pages_apply_security_headers_and_home_overrides() {
+    let mut settings = settings_for(&start_fake_engine().await);
+    settings.search.autocomplete = "mwmbl".into();
+    let app = app(settings);
+    for uri in ["/", "/search?q=rust", "/preferences", "/about", "/stats"] {
+        let (status, body, headers) = get_uri(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        assert!(!body.contains("Settings file:"));
+    }
+    let (status, body, _) = get_uri(&app, "/?theme=dark&autocomplete=none").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("data-theme=\"dark\""));
+    assert!(body.contains("var remoteEnabled = false"));
+    for uri in ["/?theme=invalid", "/?autocomplete=invalid"] {
+        let (status, _, headers) = get_uri(&app, uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+    }
+}
+
+#[tokio::test]
+async fn open_tabs_follow_autocomplete_cookie_changes_unless_overridden() {
+    let mut settings = settings_for(&start_fake_engine().await);
+    settings.search.autocomplete = "mwmbl".into();
+    let app = app(settings);
+    for uri in ["/", "/search?q=rust"] {
+        for cookie in ["", "autocomplete=wikipedia"] {
+            let (status, body) = get_with_cookie(&app, uri, cookie).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains("var remoteEnabled = true"));
+            assert!(!body.contains("&backend=mwmbl"));
+            assert!(!body.contains("&backend=wikipedia"));
+            assert!(body.contains("&backend=none"));
+        }
+    }
+    let (_, body) = get_with_cookie(&app, "/?autocomplete=wikipedia", "autocomplete=none").await;
+    assert!(body.contains("&backend=wikipedia"));
+    let (status, body) = get_with_cookie(&app, "/autocompleter?q=rust", "autocomplete=none").await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "[]"));
+}
+
+#[tokio::test]
+async fn preferences_enforce_origin_and_fetch_metadata() {
+    let mut settings = settings_for("http://127.0.0.1:1");
+    settings.server.base_url = Some("https://search.example/".into());
+    let app = app(settings);
+    for (origin, site, allowed) in [
+        ("https://search.example", "same-origin", true),
+        ("https://search.example", "cross-site", false),
+        ("https://search.example.other", "same-site", false),
+        ("http://search.example", "same-site", false),
+        ("https://search.example:8443", "same-site", false),
+        ("null", "same-site", false),
+        ("", "cross-site", false),
+    ] {
+        let mut request = Request::post("/preferences")
+            .header(header::HOST, "search.example")
+            .header("sec-fetch-site", site);
+        if !origin.is_empty() {
+            request = request.header(header::ORIGIN, origin);
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::from("action=reset")).unwrap())
+            .await
+            .unwrap();
+        if allowed {
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert!(
+                response.headers()[header::SET_COOKIE]
+                    .to_str()
+                    .unwrap()
+                    .contains("SameSite=Lax")
+            );
+        } else {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{origin} {site}");
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+        }
+    }
 }
 
 #[tokio::test]
@@ -916,6 +1002,11 @@ async fn preferences_are_stored_in_cookies() {
         .iter()
         .map(|value| value.to_str().unwrap().to_string())
         .collect();
+    assert!(
+        cookies
+            .iter()
+            .all(|cookie| cookie.contains("; SameSite=Lax"))
+    );
     assert!(
         cookies
             .iter()
@@ -1783,6 +1874,69 @@ async fn stats_endpoint_shows_the_circuit_breaker() {
 }
 
 #[tokio::test]
+async fn readyz_reports_per_engine_status_without_changing_http_readiness() {
+    let searcher = Searcher::new(circuit_test_settings()).expect("searcher");
+    for _ in 0..2 {
+        searcher
+            .states
+            .record_failure("testeng", FailureKind::Timeout, &searcher.settings.search);
+    }
+    let app = router(AppState::new(searcher));
+
+    // The circuit is open, but /readyz still describes configuration: no
+    // engine was built and no index is open, so the instance is not ready.
+    let (status, body, _) = get_uri(&app, "/readyz").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["ready"], false, "{body}");
+    let engine = json["engine_status"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|engine| engine["engine"] == "testeng")
+        .expect("runtime state is listed even when the engine never entered the registry");
+    assert_eq!(engine["available"], false, "{body}");
+    assert_eq!(engine["circuit"], "open", "{body}");
+
+    let base_url = start_fake_engine().await;
+    let mut settings = settings_for(&base_url);
+    settings.search.circuit = CircuitSettings {
+        window: 2,
+        minimum_samples: 2,
+        failure_ratio: 1.0,
+        open_seconds: 600,
+        max_open_seconds: 600,
+        ..CircuitSettings::default()
+    };
+    settings.search.ban_time_on_fail = 0;
+    settings.search.max_ban_time_on_fail = 0;
+    let searcher = Searcher::new(settings).expect("searcher");
+    for _ in 0..2 {
+        searcher
+            .states
+            .record_failure("mwmbl", FailureKind::Timeout, &searcher.settings.search);
+    }
+    let app = router(AppState::new(searcher));
+    let (status, body, _) = get_uri(&app, "/readyz").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "an open circuit does not take a configured instance out of readiness: {body}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["ready"], true, "{body}");
+    let engine = json["engine_status"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|engine| engine["engine"] == "mwmbl")
+        .expect("the configured engine is listed");
+    assert_eq!(engine["available"], false, "{body}");
+    assert_eq!(engine["suspended"], false, "{body}");
+    assert_eq!(engine["circuit"], "open", "{body}");
+}
+
+#[tokio::test]
 async fn metrics_endpoint_exposes_the_circuit_breaker() {
     let searcher = Searcher::new(circuit_test_settings()).expect("searcher");
     for _ in 0..2 {
@@ -2037,4 +2191,276 @@ async fn mcp_over_http_is_off_by_default_and_answers_when_enabled() {
     );
     let text = body_text(response).await;
     assert!(text.contains("rustxng"), "server info is missing: {text}");
+}
+
+/// A forward proxy that counts and drops every outbound connection.
+async fn connection_trap() -> (String, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let seen = connections.clone();
+    tokio::spawn(async move {
+        while listener.accept().await.is_ok() {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    (format!("http://{address}"), connections)
+}
+
+async fn get_with_cookie(app: &Router, uri: &str, cookie: &str) -> (StatusCode, String) {
+    let request = Request::builder()
+        .uri(uri)
+        .header(header::COOKIE, cookie)
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    (response.status(), body_text(response).await)
+}
+
+/// A local index holding one page that matches "rust".
+fn rust_index() -> tempfile::TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    let index = rustxng::localindex::LocalIndex::open_for_write(directory.path()).unwrap();
+    index
+        .add(&rustxng::localindex::Page {
+            url: "https://docs.example/rust",
+            title: "Rust",
+            body: "Notes on rust.",
+            lang: "en",
+            snippet: "",
+        })
+        .unwrap();
+    index.commit().unwrap();
+    directory
+}
+
+#[tokio::test]
+async fn local_only_instances_never_request_remote_suggestions() {
+    let (trap, connections) = connection_trap().await;
+    let index = rust_index();
+    let mut base = settings_for("http://127.0.0.1:1");
+    base.search.autocomplete = "duckduckgo".into();
+    base.search.local_index_path = index.path().display().to_string();
+    base.outgoing.proxies.insert("all".into(), trap);
+
+    // Hybrid by default, but local-only for lack of an external engine.
+    let mut engineless = base.clone();
+    engineless.engines.clear();
+    let mut by_setting = base.clone();
+    by_setting.search.mode = Some(rustxng::settings::SearchMode::LocalOnly);
+
+    for settings in [engineless, by_setting] {
+        let app = app(settings);
+        for uri in [
+            "/",
+            "/search?q=rust",
+            "/search?q=rust&autocomplete=wikipedia",
+        ] {
+            let (status, body) = get_with_cookie(&app, uri, "autocomplete=duckduckgo").await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert!(body.contains("var remoteEnabled = false"), "{uri}");
+            assert!(!body.contains("&backend=wikipedia"), "{uri}");
+        }
+        for uri in [
+            "/autocompleter?q=rust",
+            "/autocompleter?q=rust&backend=wikipedia",
+        ] {
+            let (status, body) = get_with_cookie(&app, uri, "autocomplete=duckduckgo").await;
+            assert_eq!((status, body.as_str()), (StatusCode::OK, "[]"), "{uri}");
+        }
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+
+    // The trap does see the suggestions of an instance that may go online.
+    let (status, _) = get_with_cookie(&app(base), "/autocompleter?q=rust", "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(connections.load(Ordering::SeqCst) > 0);
+}
+
+fn engines_of(body: &str) -> Vec<String> {
+    let json: serde_json::Value = serde_json::from_str(body).unwrap_or_else(|_| panic!("{body}"));
+    let mut names: Vec<String> = json["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|result| result["engines"].as_array().unwrap())
+        .map(|name| name.as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+#[tokio::test]
+async fn search_query_overrides_replace_cookie_preferences() {
+    let base_url = start_fake_engine().await;
+    let mut settings = settings_for(&base_url);
+    let mut second = settings.engines[0].clone();
+    second.name = "second".into();
+    second.shortcut = Some("sec".into());
+    settings.engines.push(second);
+    let app = app(settings);
+    let cookie = "disabled_engines=second; theme=black";
+
+    for (query, expected) in [
+        ("", vec!["mwmbl"]),
+        ("&enabled_engines=second", vec!["mwmbl", "second"]),
+        (
+            "&enabled_engines=second&disabled_engines=mwmbl",
+            vec!["second"],
+        ),
+    ] {
+        let uri = format!("/search?q=rust&format=json{query}");
+        let (status, body) = get_with_cookie(&app, &uri, cookie).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(engines_of(&body), expected, "{query}");
+    }
+
+    let (status, body) =
+        get_with_cookie(&app, "/search?q=rust&theme=dark&autocomplete=mwmbl", cookie).await;
+    assert_eq!(status, StatusCode::OK);
+    let html = scraper::Html::parse_document(&body);
+    let dark = scraper::Selector::parse("html[data-theme=dark]").unwrap();
+    assert_eq!(html.select(&dark).count(), 1);
+    // The pinning script must follow the one that reads the theme cookie.
+    let pinned = body.find("dataset.theme = \"dark\"").expect("pinned theme");
+    assert!(body.find("dataset.theme = preference").unwrap() < pinned);
+    assert!(body.contains("var remoteEnabled = true"));
+    assert!(body.contains("'&backend=none' : '&backend=mwmbl'"));
+
+    let (_, body) = get_with_cookie(
+        &app,
+        "/search?q=rust&autocomplete=none",
+        "autocomplete=duckduckgo",
+    )
+    .await;
+    assert!(body.contains("var remoteEnabled = false"));
+
+    for query in ["theme=neon", "autocomplete=google", "image_proxy=maybe"] {
+        let uri = format!("/search?q=rust&format=json&{query}");
+        let (status, body) = get_with_cookie(&app, &uri, "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert!(
+            body.contains("\"error_kind\":\"validation\""),
+            "{query}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn enabled_engines_cannot_widen_a_local_only_instance() {
+    let (trap, connections) = connection_trap().await;
+    let index = rust_index();
+    let mut settings = settings_for("http://127.0.0.1:1");
+    settings.search.local_index_path = index.path().display().to_string();
+    settings.search.mode = Some(rustxng::settings::SearchMode::LocalOnly);
+    settings.outgoing.proxies.insert("all".into(), trap);
+
+    let uri = "/search?q=rust&format=json&enabled_engines=mwmbl&mode=hybrid";
+    let (status, body) = get_with_cookie(&app(settings), uri, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(engines_of(&body), ["local_index"]);
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn wrong_methods_answer_json_callers_with_the_error_envelope() {
+    let app = app(settings_for("http://127.0.0.1:1"));
+    let send = |method: &str, uri: &str, accept: &str| {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::ACCEPT, accept)
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(request)
+    };
+    for (uri, accept) in [
+        ("/map", "application/json"),
+        ("/search?format=json", "*/*"),
+        ("/healthz", "application/json"),
+    ] {
+        let response = send("PUT", uri, accept).await.unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{uri}");
+        let allow = response.headers()[header::ALLOW].to_str().unwrap();
+        assert!(allow.contains("GET"), "{uri}: {allow}");
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let body: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
+        assert_eq!(body["error_kind"], "validation", "{uri}");
+        assert!(body["error"].is_string(), "{uri}");
+    }
+    let response = send("PUT", "/healthz", "text/html").await.unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert!(body_text(response).await.is_empty());
+}
+
+#[tokio::test]
+async fn mcp_http_methods_match_the_documented_statuses() {
+    let mut settings = settings_for("http://127.0.0.1:1");
+    settings.mcp.http = true;
+    let app = app(settings);
+    let send = |method: &str, session: Option<&str>, body: &str| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri("/mcp")
+            .header(header::HOST, "127.0.0.1:29483")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream");
+        if let Some(session) = session {
+            request = request.header("mcp-session-id", session);
+        }
+        app.clone()
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+    };
+    let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+    let listing = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+    let ready = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+
+    let response = send("POST", None, initialize).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let session = response.headers()["mcp-session-id"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let response = send("POST", Some(&session), ready).await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+    let response = send("GET", Some(&session), "").await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/event-stream"
+    );
+    drop(response);
+    let response = send("DELETE", Some(&session), "").await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+    for (method, session, body, status) in [
+        ("GET", None, "", StatusCode::BAD_REQUEST),
+        ("DELETE", None, "", StatusCode::BAD_REQUEST),
+        ("GET", Some(session.as_str()), "", StatusCode::NOT_FOUND),
+        (
+            "POST",
+            Some(session.as_str()),
+            listing,
+            StatusCode::NOT_FOUND,
+        ),
+        ("POST", None, listing, StatusCode::BAD_REQUEST),
+    ] {
+        let response = send(method, session, body).await.unwrap();
+        assert_eq!(response.status(), status, "{method} {session:?}");
+    }
+    // Session cleanup runs asynchronously; a duplicate DELETE may return 202 or 404.
+    let repeat_delete = send("DELETE", Some(session.as_str()), "").await.unwrap();
+    assert!(
+        matches!(
+            repeat_delete.status(),
+            StatusCode::ACCEPTED | StatusCode::NOT_FOUND
+        ),
+        "duplicate DELETE returned {}",
+        repeat_delete.status()
+    );
+    let response = send("PUT", None, "").await.unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(response.headers()[header::ALLOW], "GET, POST, DELETE");
 }

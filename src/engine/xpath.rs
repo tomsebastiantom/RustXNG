@@ -7,12 +7,13 @@
 //! * predicates `[@attr]`, `[@attr="v"]`, `[contains(@attr, "v")]`,
 //!   `[1]`, `[last()]` (also on a parenthesised path: `(./a/@href)[last()]`)
 //! * terminals `/@attr` and `/text()`, otherwise the element text is used
-//! * value functions `concat(...)`, `substring-before(expr, "s")`,
-//!   `substring-after(expr, "s")`
 //!
 //! Anything else is rejected with an error, never silently mis-parsed.
 
-use scraper::{ElementRef, Html, Selector};
+use std::collections::HashSet;
+use std::hash::Hash;
+
+use scraper::{ElementRef, Html};
 
 use crate::engine::xml::{XmlDocument, XmlElement};
 
@@ -44,6 +45,9 @@ enum Terminal {
 pub struct XPath {
     steps: Vec<Step>,
     terminal: Terminal,
+    /// Positions of a parenthesised path: they index the whole result, where
+    /// a step's own positions count the siblings under each context node.
+    group_positions: Vec<Predicate>,
 }
 
 /// A value selected by an XPath expression.
@@ -71,7 +75,6 @@ impl XPath {
         if trimmed.is_empty() {
             return Err("empty XPath expression".to_string());
         }
-        // (path)[last()] / (path)[1]: apply the position to the deepest step.
         if trimmed.starts_with('(') {
             let closing = trimmed
                 .rfind(")[")
@@ -80,6 +83,10 @@ impl XPath {
             let suffix = &trimmed[closing + 1..];
             let mut path = XPath::parse(inner)?;
             let predicate = parse_predicate(suffix)?;
+            if matches!(predicate, Predicate::Position(_) | Predicate::Last) {
+                path.group_positions.push(predicate);
+                return Ok(path);
+            }
             match path.steps.last_mut() {
                 Some(step) => step.predicates.push(predicate),
                 None => return Err(format!("nothing to index in {expression:?}")),
@@ -145,135 +152,189 @@ impl XPath {
         if steps.is_empty() && matches!(terminal, Terminal::Element) {
             return Err(format!("no element steps in {expression:?}"));
         }
-        Ok(XPath { steps, terminal })
+        Ok(XPath {
+            steps,
+            terminal,
+            group_positions: Vec::new(),
+        })
     }
 
     /// Select the matching values from a document.
     pub fn select<'a>(&self, root: &'a Html) -> Vec<Node<'a>> {
-        let mut nodes: Vec<ElementRef<'a>> = vec![root.root_element()];
-        for step in &self.steps {
-            let mut matched: Vec<ElementRef<'a>> = Vec::new();
-            for element in &nodes {
-                let candidates: Vec<ElementRef<'a>> = if step.descendant {
-                    element.descendants().filter_map(ElementRef::wrap).collect()
-                } else {
-                    element.children().filter_map(ElementRef::wrap).collect()
-                };
-                matched.extend(
-                    candidates
-                        .into_iter()
-                        .filter(|candidate| step.matches(*candidate)),
-                );
-            }
-            nodes = step.apply_positions(matched);
-        }
-        self.terminal_map(nodes)
+        self.select_in(root.root_element())
     }
 
     /// Select the matching values from a subtree (used for per-result fields).
     pub fn select_in<'a>(&self, context: ElementRef<'a>) -> Vec<Node<'a>> {
-        let mut nodes: Vec<ElementRef<'a>> = vec![context];
-        for step in &self.steps {
-            let mut matched: Vec<ElementRef<'a>> = Vec::new();
-            for element in &nodes {
-                let candidates: Vec<ElementRef<'a>> = if step.descendant {
-                    element.descendants().filter_map(ElementRef::wrap).collect()
-                } else {
-                    element.children().filter_map(ElementRef::wrap).collect()
-                };
-                matched.extend(
-                    candidates
-                        .into_iter()
-                        .filter(|candidate| step.matches(*candidate)),
-                );
-            }
-            nodes = step.apply_positions(matched);
-        }
-        self.terminal_map(nodes)
-    }
-
-    fn terminal_map<'a>(&self, nodes: Vec<ElementRef<'a>>) -> Vec<Node<'a>> {
-        match &self.terminal {
-            Terminal::Element => nodes.into_iter().map(Node::Element).collect(),
+        let nodes = self.walk(vec![context], false).into_iter();
+        let mut values: Vec<Node<'a>> = match &self.terminal {
+            Terminal::Element => nodes.map(Node::Element).collect(),
             Terminal::Text => nodes
-                .into_iter()
                 .map(|node| Node::Text(crate::engine::util::text(node)))
                 .collect(),
             Terminal::Attribute(name) => nodes
-                .into_iter()
-                .filter_map(|element| {
-                    element
-                        .value()
-                        .attr(name)
-                        .map(|value| Node::Text(value.trim().to_string()))
-                })
+                .filter_map(|element| element.value().attr(name))
+                .map(|value| Node::Text(value.trim().to_string()))
                 .collect(),
-        }
+        };
+        apply_positions(&self.group_positions, &mut values);
+        values
     }
+
     /// Select matching values from an XML document (see crate::engine::xml).
-    ///
-    /// Mirrors XPath::select step for step, but walks the XML tree instead of an
-    /// HTML tree. Kept as a parallel implementation rather than a generic one
-    /// because the HTML path must not change behaviour at all: every CSS-scraped
-    /// engine depends on it.
     pub fn select_xml<'a>(&self, document: &'a XmlDocument) -> Vec<XmlNode<'a>> {
-        let mut nodes: Vec<&XmlElement> = document.roots.iter().collect();
-        for (index, step) in self.steps.iter().enumerate() {
-            let mut matched: Vec<&XmlElement> = Vec::new();
-            for element in &nodes {
-                // The document root is itself a candidate for the first step.
-                // XPath's //RDF matches the document element, but the loop below
-                // only ever looks at children/descendants, so without this the
-                // root would be unreachable and //RDF//item could never match.
-                if index == 0 && step.matches_xml(element) {
-                    matched.push(element);
-                }
-                let candidates: Vec<&XmlElement> = if step.descendant {
-                    element.descendants()
-                } else {
-                    element.children.iter().collect()
-                };
-                matched.extend(candidates.into_iter().filter(|c| step.matches_xml(c)));
-            }
-            nodes = step.apply_positions_xml(matched);
-        }
-        self.terminal_map_xml(nodes)
+        self.xml_values(self.walk(document.roots.iter().collect(), true))
     }
 
     /// Select matching values from an XML subtree (per-result fields).
     pub fn select_xml_in<'a>(&self, context: &'a XmlElement) -> Vec<XmlNode<'a>> {
-        let mut nodes: Vec<&XmlElement> = vec![context];
-        for step in &self.steps {
-            let mut matched: Vec<&XmlElement> = Vec::new();
-            for element in &nodes {
-                let candidates: Vec<&XmlElement> = if step.descendant {
-                    element.descendants()
-                } else {
-                    element.children.iter().collect()
-                };
-                matched.extend(candidates.into_iter().filter(|c| step.matches_xml(c)));
-            }
-            nodes = step.apply_positions_xml(matched);
-        }
-        self.terminal_map_xml(nodes)
+        self.xml_values(self.walk(vec![context], false))
     }
 
-    fn terminal_map_xml<'a>(&self, nodes: Vec<&'a XmlElement>) -> Vec<XmlNode<'a>> {
-        match &self.terminal {
-            Terminal::Element => nodes.into_iter().map(XmlNode::Element).collect(),
+    fn xml_values<'a>(&self, nodes: Vec<&'a XmlElement>) -> Vec<XmlNode<'a>> {
+        let nodes = nodes.into_iter();
+        let mut values: Vec<XmlNode<'a>> = match &self.terminal {
+            Terminal::Element => nodes.map(XmlNode::Element).collect(),
             Terminal::Text => nodes
-                .into_iter()
-                .map(|element| XmlNode::Text(crate::engine::util::clean(&xml_text(element))))
+                .map(|element| XmlNode::Text(crate::engine::util::clean(&element.full_text())))
                 .collect(),
             Terminal::Attribute(name) => nodes
-                .into_iter()
-                .filter_map(|element| {
-                    element
-                        .attr(name)
-                        .map(|v| XmlNode::Text(v.trim().to_string()))
-                })
+                .filter_map(|element| element.attr(name))
+                .map(|value| XmlNode::Text(value.trim().to_string()))
                 .collect(),
+        };
+        apply_positions(&self.group_positions, &mut values);
+        values
+    }
+
+    /// Elements the steps reach from `start`, unique and in document order.
+    ///
+    /// `include_start` treats the start nodes as the children of a document
+    /// node: `/RDF` selects among them alone, `//RDF` also looks below them.
+    fn walk<N: StepNode>(&self, start: Vec<N>, include_start: bool) -> Vec<N> {
+        let mut nodes = start.clone();
+        let mut nested = false;
+        for (index, step) in self.steps.iter().enumerate() {
+            let mut selected = Vec::new();
+            if index == 0 && include_start {
+                step.select_siblings(start.clone(), &mut selected);
+                if !step.descendant {
+                    nodes = selected;
+                    continue;
+                }
+            }
+            // `//tag[1]` is the first match under each parent, so every
+            // descendant-or-self node is a context of its own.
+            let mut parents = HashSet::new();
+            for node in nodes {
+                let mut pending = vec![node];
+                while let Some(parent) = pending.pop() {
+                    if !parents.insert(parent.id()) {
+                        continue;
+                    }
+                    let children = parent.child_elements();
+                    if step.descendant {
+                        pending.extend(children.iter().rev().copied());
+                    }
+                    step.select_siblings(children, &mut selected);
+                }
+            }
+            nested |= step.descendant;
+            nodes = if nested {
+                document_order(&start, selected)
+            } else {
+                selected
+            };
         }
+        nodes
+    }
+}
+
+/// What the step evaluation needs from an HTML or XML element.
+trait StepNode: Copy {
+    type Id: Eq + Hash;
+
+    fn id(self) -> Self::Id;
+    fn child_elements(self) -> Vec<Self>;
+    fn is_named(self, tag: &str) -> bool;
+    fn attribute(&self, name: &str) -> Option<&str>;
+}
+
+impl<'a> StepNode for ElementRef<'a> {
+    type Id = *const scraper::node::Element;
+
+    fn id(self) -> Self::Id {
+        self.value()
+    }
+
+    fn child_elements(self) -> Vec<Self> {
+        self.children().filter_map(ElementRef::wrap).collect()
+    }
+
+    fn is_named(self, tag: &str) -> bool {
+        tag == "*" || self.value().name() == tag
+    }
+
+    fn attribute(&self, name: &str) -> Option<&str> {
+        self.value().attr(name)
+    }
+}
+
+impl StepNode for &XmlElement {
+    type Id = *const XmlElement;
+
+    fn id(self) -> Self::Id {
+        self
+    }
+
+    fn child_elements(self) -> Vec<Self> {
+        self.children.iter().collect()
+    }
+
+    /// Namespace tolerant, so a feed that puts its items in a default
+    /// namespace still answers to `//item`.
+    fn is_named(self, tag: &str) -> bool {
+        self.matches_tag(tag)
+    }
+
+    fn attribute(&self, name: &str) -> Option<&str> {
+        self.attr(name)
+    }
+}
+
+/// Sorts `selected` by walking the trees it was selected from.
+fn document_order<N: StepNode>(start: &[N], selected: Vec<N>) -> Vec<N> {
+    if selected.len() < 2 {
+        return selected;
+    }
+    let mut wanted: HashSet<N::Id> = selected.into_iter().map(N::id).collect();
+    let mut ordered = Vec::with_capacity(wanted.len());
+    let mut pending: Vec<N> = start.iter().rev().copied().collect();
+    while let Some(node) = pending.pop() {
+        if wanted.remove(&node.id()) {
+            ordered.push(node);
+            if wanted.is_empty() {
+                break;
+            }
+        }
+        pending.extend(node.child_elements().into_iter().rev());
+    }
+    ordered
+}
+
+/// Applies the positional predicates of a list to one node set.
+fn apply_positions<T>(predicates: &[Predicate], nodes: &mut Vec<T>) {
+    for predicate in predicates {
+        let keep = match predicate {
+            Predicate::Position(index) => index.checked_sub(1),
+            Predicate::Last => nodes.len().checked_sub(1),
+            _ => continue,
+        };
+        let kept = keep.filter(|&index| index < nodes.len());
+        *nodes = kept
+            .map(|index| nodes.swap_remove(index))
+            .into_iter()
+            .collect();
     }
 }
 
@@ -288,117 +349,34 @@ impl<'a> XmlNode<'a> {
     /// The text of the node, collapsed like Node::text.
     pub fn text(&self) -> String {
         match self {
-            Self::Element(element) => crate::engine::util::clean(&xml_text(element)),
+            Self::Element(element) => crate::engine::util::clean(&element.full_text()),
             Self::Text(text) => crate::engine::util::clean(text),
         }
     }
 }
 
-/// The text of an element and its descendants, joined with spaces.
-///
-/// Mirrors scraper's ElementRef::text so an XML result and an HTML result
-/// produce the same string for the same markup.
-fn xml_text(element: &XmlElement) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if !element.text.trim().is_empty() {
-        parts.push(element.text.clone());
-    }
-    for child in &element.children {
-        let text = xml_text(child);
-        if !text.trim().is_empty() {
-            parts.push(text);
-        }
-    }
-    parts.join(" ")
-}
-
 impl Step {
-    /// Positional predicates over an XML node set (see apply_positions).
-    fn apply_positions_xml<'a>(&self, matched: Vec<&'a XmlElement>) -> Vec<&'a XmlElement> {
-        let mut current = matched;
-        for predicate in &self.predicates {
-            match predicate {
-                Predicate::Position(index) => {
-                    current = if *index > 0 && *index <= current.len() {
-                        vec![current[*index - 1]]
-                    } else {
-                        Vec::new()
-                    };
-                }
-                Predicate::Last => {
-                    current = current.last().copied().map(|e| vec![e]).unwrap_or_default();
-                }
-                _ => {}
-            }
-        }
-        current
-    }
-
-    /// Whether an XML element matches this step.
+    /// Adds the elements of one sibling list that satisfy the step.
     ///
-    /// Tag matching is namespace tolerant (see XmlElement::matches_tag), so a
-    /// feed that puts its items in a default namespace still answers to //item.
-    fn matches_xml(&self, element: &XmlElement) -> bool {
-        if !element.matches_tag(&self.tag) {
-            return false;
-        }
-        self.predicates.iter().all(|predicate| match predicate {
-            Predicate::Exists(attribute) => element.attr(attribute).is_some(),
-            Predicate::Equals(attribute, expected) => {
-                element.attr(attribute) == Some(expected.as_str())
-            }
-            Predicate::Contains(attribute, needle) => element
-                .attr(attribute)
-                .map(|value| value.contains(needle.as_str()))
-                .unwrap_or(false),
-            Predicate::Position(_) | Predicate::Last => true,
-        })
-    }
-}
-
-impl Step {
-    /// Positional predicates apply to the combined result of the step, exactly
-    /// like an XPath node set.
-    fn apply_positions<'a>(&self, matched: Vec<ElementRef<'a>>) -> Vec<ElementRef<'a>> {
-        let mut current = matched;
+    /// Predicates filter in order: `[@a][1]` is the first element with `a`.
+    fn select_siblings<N: StepNode>(&self, mut siblings: Vec<N>, selected: &mut Vec<N>) {
+        siblings.retain(|node| node.is_named(&self.tag));
         for predicate in &self.predicates {
             match predicate {
-                Predicate::Position(index) => {
-                    current = if *index > 0 && *index <= current.len() {
-                        vec![current[*index - 1]]
-                    } else {
-                        Vec::new()
-                    };
+                Predicate::Exists(name) => siblings.retain(|node| node.attribute(name).is_some()),
+                Predicate::Equals(name, expected) => {
+                    siblings.retain(|node| node.attribute(name) == Some(expected.as_str()));
                 }
-                Predicate::Last => {
-                    current = current
-                        .last()
-                        .copied()
-                        .map(|element| vec![element])
-                        .unwrap_or_default();
+                Predicate::Contains(name, needle) => siblings.retain(|node| {
+                    node.attribute(name)
+                        .is_some_and(|value| value.contains(needle.as_str()))
+                }),
+                Predicate::Position(_) | Predicate::Last => {
+                    apply_positions(std::slice::from_ref(predicate), &mut siblings);
                 }
-                _ => {}
             }
         }
-        current
-    }
-
-    fn matches(&self, element: ElementRef<'_>) -> bool {
-        if self.tag != "*" && element.value().name() != self.tag {
-            return false;
-        }
-        self.predicates.iter().all(|predicate| match predicate {
-            Predicate::Exists(attribute) => element.value().attr(attribute).is_some(),
-            Predicate::Equals(attribute, expected) => {
-                element.value().attr(attribute) == Some(expected.as_str())
-            }
-            Predicate::Contains(attribute, needle) => element
-                .value()
-                .attr(attribute)
-                .map(|value| value.contains(needle.as_str()))
-                .unwrap_or(false),
-            Predicate::Position(_) | Predicate::Last => true,
-        })
+        selected.append(&mut siblings);
     }
 }
 
@@ -487,137 +465,6 @@ fn unquote(value: &str) -> String {
         .to_string()
 }
 
-/// Evaluate one of the value functions upstream supports on fields:
-/// `concat(...)`, `substring-before(path, "s")`, `substring-after(path, "s")`
-/// or a plain path. Returns the first value, like upstream's `query()[0]`.
-pub fn evaluate_first(root: &Html, expression: &str) -> Option<String> {
-    evaluate_value(root, expression.trim())
-}
-
-/// Like `evaluate_first`, but relative to a result element.
-pub fn evaluate_in(context: ElementRef<'_>, expression: &str) -> Option<String> {
-    let expression = expression.trim();
-    if let Some(rest) = expression.strip_prefix("concat(") {
-        let rest = rest.strip_suffix(')')?;
-        let mut output = String::new();
-        let mut remainder = rest;
-        loop {
-            let (argument, tail) = split_first_argument(remainder)?;
-            output.push_str(&evaluate_in(context, &argument).unwrap_or_default());
-            if tail.trim().is_empty() {
-                break;
-            }
-            remainder = tail;
-        }
-        return Some(output);
-    }
-    if let Some(rest) = expression
-        .strip_prefix("substring-after(")
-        .or_else(|| expression.strip_prefix("substring-before("))
-    {
-        let after = expression.starts_with("substring-after(");
-        let rest = rest.strip_suffix(')')?;
-        let (path, needle) = split_call_arguments(rest).ok()?;
-        let value = evaluate_in(context, &path)?;
-        let needle = unquote(&needle);
-        if after {
-            return value.split_once(&needle).map(|(_, tail)| tail.to_string());
-        }
-        return value.split_once(&needle).map(|(head, _)| head.to_string());
-    }
-    if expression.len() >= 2 {
-        let bytes = expression.as_bytes();
-        if (bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')
-        {
-            return Some(expression[1..expression.len() - 1].to_string());
-        }
-    }
-    let xpath = XPath::parse(expression).ok()?;
-    xpath
-        .select_in(context)
-        .into_iter()
-        .map(|node| node.text())
-        .find(|value| !value.is_empty())
-}
-
-fn evaluate_value(root: &Html, expression: &str) -> Option<String> {
-    let expression = expression.trim();
-    // A quoted string literal is a value of its own (used inside concat()).
-    if expression.len() >= 2 {
-        let bytes = expression.as_bytes();
-        if (bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')
-        {
-            return Some(expression[1..expression.len() - 1].to_string());
-        }
-    }
-    if let Some(rest) = expression.strip_prefix("concat(") {
-        let rest = rest.strip_suffix(')')?;
-        let mut arguments = Vec::new();
-        let mut remainder = rest;
-        loop {
-            let (argument, tail) = split_first_argument(remainder)?;
-            arguments.push(argument);
-            if tail.trim().is_empty() {
-                break;
-            }
-            remainder = tail;
-        }
-        let mut output = String::new();
-        for argument in arguments {
-            output.push_str(&evaluate_value(root, &argument).unwrap_or_default());
-        }
-        return Some(output);
-    }
-    if let Some(rest) = expression
-        .strip_prefix("substring-after(")
-        .or_else(|| expression.strip_prefix("substring-before("))
-    {
-        let after = expression.starts_with("substring-after(");
-        let rest = rest.strip_suffix(')')?;
-        let (path, needle) = split_call_arguments(rest).ok()?;
-        let value = evaluate_value(root, &path)?;
-        let needle = unquote(&needle);
-        if after {
-            return value.split_once(&needle).map(|(_, tail)| tail.to_string());
-        }
-        return value.split_once(&needle).map(|(head, _)| head.to_string());
-    }
-    let xpath = XPath::parse(expression).ok()?;
-    xpath
-        .select(root)
-        .into_iter()
-        .map(|node| node.text())
-        .find(|value| !value.is_empty())
-}
-
-fn split_first_argument(text: &str) -> Option<(String, &str)> {
-    let mut depth = 0usize;
-    let mut quote: Option<char> = None;
-    for (index, character) in text.char_indices() {
-        match quote {
-            Some(active) if character == active => quote = None,
-            Some(_) => {}
-            None => match character {
-                '\'' | '"' => quote = Some(character),
-                '(' => depth += 1,
-                ')' => depth = depth.saturating_sub(1),
-                ',' if depth == 0 => {
-                    return Some((text[..index].to_string(), &text[index + 1..]));
-                }
-                _ => {}
-            },
-        }
-    }
-    Some((text.to_string(), ""))
-}
-
-/// Compile a CSS selector for the fast paths (results containers).
-pub fn selector(css: &str) -> Result<Selector, String> {
-    Selector::parse(css).map_err(|error| format!("bad selector {css:?}: {error:?}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,18 +529,6 @@ mod tests {
         };
         let snippet = XPath::parse("./p[@class=\"s\"]").unwrap();
         assert_eq!(snippet.select_in(first).len(), 1);
-    }
-
-    #[test]
-    fn value_functions_are_supported() {
-        let html = document();
-        assert_eq!(
-            evaluate_first(
-                &html,
-                "concat('https://', substring-after(//div[@class=\"other\"]/a/@href, '://'))"
-            ),
-            Some("https://third.example".to_string())
-        );
     }
 
     #[test]

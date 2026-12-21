@@ -63,9 +63,8 @@ const report = await client.research("rust async runtimes", {
   max_sources: 10,
 });
 
-// Streaming variant: an async generator over the SSE frames, each one a
-// typed { event, data } pair (query / source / report / done ...). Frames
-// split across network chunks are reassembled transparently.
+// Each SSE frame yields an { event, data } pair.
+// The `done` event carries the final report.
 for await (const event of client.researchStream("rust async runtimes")) {
   console.log(event.event, event.data);
 }

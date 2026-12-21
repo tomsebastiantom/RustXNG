@@ -102,10 +102,6 @@ impl Engine for Jina {
     }
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 /// Upstream parses the date with dateutil; ISO 8601 and RFC 2822 are accepted.
 fn date(value: &str) -> Option<String> {
     let value = value.trim();

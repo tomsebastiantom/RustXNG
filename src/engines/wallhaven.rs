@@ -142,22 +142,6 @@ fn purity(safesearch: u8) -> &'static str {
     }
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
-/// Upstream's `humanize_bytes` (base 1024, two decimals).
-fn humanize_bytes(mut size: f64) -> String {
-    const SUFFIX: [&str; 5] = ["B ", "KB", "MB", "GB", "TB"];
-    let mut position = 0usize;
-    while size > 1024.0 && position < SUFFIX.len() {
-        position += 1;
-        size /= 1024.0;
-    }
-    let position = position.min(SUFFIX.len() - 1);
-    format!("{size:.2} {}", SUFFIX[position])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

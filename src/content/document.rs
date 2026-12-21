@@ -343,12 +343,15 @@ fn parse_delimited(body: &str, delimiter: char) -> (Vec<Vec<String>>, bool) {
     let mut quoted = false;
     let mut at_start = true;
     let mut field_clipped = false;
+    // Whitespace inside quotes is data; only what follows them is padding.
+    let mut quoted_len = 0;
     let mut column = 0;
     let mut chars = body.chars().peekable();
     while let Some(mut character) = chars.next() {
         if quoted && character == '"' {
             if chars.next_if_eq(&'"').is_none() {
                 quoted = false;
+                quoted_len = cell.len();
                 continue;
             }
             character = '"';
@@ -360,9 +363,10 @@ fn parse_delimited(body: &str, delimiter: char) -> (Vec<Vec<String>>, bool) {
             }
             if character == delimiter || character == '\n' {
                 if column < MAX_COLUMNS {
-                    row.push(cell.trim().to_string());
+                    row.push(trim_unquoted(&cell, quoted_len));
                 }
                 cell.clear();
+                quoted_len = 0;
                 field_clipped = false;
                 at_start = true;
                 if character == delimiter {
@@ -392,7 +396,10 @@ fn parse_delimited(body: &str, delimiter: char) -> (Vec<Vec<String>>, bool) {
         }
     }
     if column < MAX_COLUMNS {
-        row.push(cell.trim().to_string());
+        if quoted {
+            quoted_len = cell.len();
+        }
+        row.push(trim_unquoted(&cell, quoted_len));
     }
     if row.iter().any(|cell| !cell.is_empty()) {
         if rows.len() > MAX_RECORDS {
@@ -402,6 +409,15 @@ fn parse_delimited(body: &str, delimiter: char) -> (Vec<Vec<String>>, bool) {
         }
     }
     (rows, truncated)
+}
+
+/// Trims a CSV cell outside its first `quoted_len` bytes.
+fn trim_unquoted(cell: &str, quoted_len: usize) -> String {
+    if quoted_len == 0 {
+        return cell.trim().to_string();
+    }
+    let (quoted, rest) = cell.split_at(quoted_len);
+    format!("{quoted}{}", rest.trim_end())
 }
 
 fn render_xml(body: &str, output: &mut Output, input_clipped: bool) -> (Vec<Value>, bool) {

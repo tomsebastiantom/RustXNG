@@ -1,0 +1,53 @@
+# Default-deny NetworkPolicy for the RustXNG pods.
+#
+# Ingress: only port 29483, and only from the ingress controller namespace
+# (adjust the namespaceSelector label to your controller, e.g. ingress-nginx).
+# Egress: DNS to kube-system plus plain HTTPS/HTTP to the internet, which the
+# metasearch engine needs to query upstream providers. If you run with a
+# local index only (profile clean, no external engines), drop the 80/443
+# egress rule.
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rustxng
+  labels:
+    app: rustxng
+spec:
+  podSelector:
+    matchLabels:
+      app: rustxng
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 29483
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 443

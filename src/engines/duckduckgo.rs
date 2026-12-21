@@ -47,13 +47,18 @@ impl Engine for DuckDuckGo {
                 "duckduckgo does not accept queries with 500 or more characters".into(),
             ));
         }
+        let language = locale_language(&query.locale);
         let region = locale_region(&query.locale);
-        let region = if region == "all" {
-            "wt-wt".to_string()
-        } else {
-            region
+        let (market, region) = match (language.as_str(), region.as_str()) {
+            ("ja", "all" | "jp") => ("jp-jp", "jp"),
+            ("ko", "all" | "kr") => ("kr-kr", "kr"),
+            (_, "all") => ("wt-wt", "all"),
+            (_, region) => (region, region),
         };
-        let mut form = vec![("q".to_string(), text), ("kl".to_string(), region)];
+        let mut form = vec![
+            ("q".to_string(), text),
+            ("kl".to_string(), market.to_string()),
+        ];
         if let Some(range) = query.time_range {
             let value = match range {
                 TimeRange::Day => "d",
@@ -75,22 +80,22 @@ impl Engine for DuckDuckGo {
         if pageno > 1 {
             form.push(("s".to_string(), ((pageno - 1) * 10).to_string()));
         }
-        let request = EngineRequest::post(BASE_URL)
+        let mut request = EngineRequest::post(BASE_URL)
             .form(form)
             .header("Referer", "https://html.duckduckgo.com/")
-            .header(
-                "Accept-Language",
-                &format!(
-                    "{0},{0}-{1};q=0.7",
-                    locale_language(&query.locale),
-                    locale_region(&query.locale).to_uppercase()
-                ),
-            )
             .header("Origin", "https://html.duckduckgo.com")
             .header("Sec-Fetch-Dest", "document")
             .header("Sec-Fetch-Mode", "navigate")
             .header("Sec-Fetch-Site", "same-origin")
             .header("Sec-Fetch-User", "?1");
+        if language != "all" {
+            let accept_language = if region == "all" {
+                language
+            } else {
+                format!("{language},{language}-{};q=0.7", region.to_uppercase())
+            };
+            request.set_header("Accept-Language", &accept_language);
+        }
         Ok(request)
     }
 
@@ -173,6 +178,48 @@ mod tests {
     }
 
     #[test]
+    fn highlighted_query_terms_keep_the_snippet_spacing() {
+        // Snippet markup as served for "tokio runtime"; the second snippet is shortened.
+        let html = r#"
+        <div id="links">
+          <div class="result results_links results_links_deep web-result ">
+            <h2 class="result__title"><a rel="nofollow" class="result__a" href="https://docs.rs/tokio/latest/tokio/runtime/">tokio::runtime - Rust - Docs.rs</a></h2>
+            <a class="result__snippet" href="https://docs.rs/tokio/latest/tokio/runtime/">The <b>Tokio</b> <b>runtime</b>. Unlike other Rust programs, asynchronous applications require <b>runtime</b> support.</a>
+          </div>
+          <div class="result results_links results_links_deep web-result ">
+            <h2 class="result__title"><a rel="nofollow" class="result__a" href="https://github.com/tokio-rs/tokio/releases">Releases · tokio-rs/tokio · GitHub</a></h2>
+            <a class="result__snippet" href="https://github.com/tokio-rs/tokio/releases">A <b>runtime</b> for writing reliable asynchronous applications with Rust. - Releases · <b>tokio</b>-rs/<b>tokio</b></a>
+          </div>
+        </div>"#;
+        let response = EngineResponse::new(200, BASE_URL, html.as_bytes().to_vec());
+        let engine = DuckDuckGo::from_config(&EngineConfig::new(
+            "duckduckgo",
+            "duckduckgo",
+            "ddg",
+            &["general"],
+        ))
+        .unwrap();
+        let query = Query::parse("rust", &crate::engine::EngineRegistry::default(), &[]);
+        let items = engine.parse(&response, &query).unwrap();
+        let contents: Vec<&str> = items
+            .iter()
+            .filter_map(|item| match item {
+                EngineItem::Result(result) => Some(result.content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            contents,
+            [
+                "The Tokio runtime. Unlike other Rust programs, asynchronous applications \
+                 require runtime support.",
+                "A runtime for writing reliable asynchronous applications with Rust. \
+                 - Releases · tokio-rs/tokio",
+            ]
+        );
+    }
+
+    #[test]
     fn captcha_pages_are_detected() {
         let body = "<html><body>Unfortunately, bots use DuckDuckGo too. anomaly</body></html>";
         let response = EngineResponse::new(200, BASE_URL, body.as_bytes().to_vec());
@@ -212,5 +259,31 @@ mod tests {
         assert!(request.form.contains(&("kp".to_string(), "1".to_string())));
         assert!(request.form.contains(&("s".to_string(), "10".to_string())));
         assert_eq!(form[0], "q");
+    }
+
+    #[test]
+    fn east_asian_markets_use_duckduckgo_region_codes() {
+        let config = EngineConfig::new("duckduckgo", "duckduckgo", "ddg", &["general"]);
+        let engine = DuckDuckGo::from_config(&config).unwrap();
+        let mut query = Query::parse("rust", &crate::engine::EngineRegistry::default(), &[]);
+        for (locale, market, language) in [
+            ("ja", "jp-jp", Some("ja,ja-JP;q=0.7")),
+            ("ja-JP", "jp-jp", Some("ja,ja-JP;q=0.7")),
+            ("ko", "kr-kr", Some("ko,ko-KR;q=0.7")),
+            ("ko-KR", "kr-kr", Some("ko,ko-KR;q=0.7")),
+            ("fr", "wt-wt", Some("fr")),
+            ("all", "wt-wt", None),
+        ] {
+            query.locale = locale.into();
+            let request = engine.build_request(&query, 1).unwrap();
+            assert!(request.form.contains(&("kl".into(), market.into())));
+            assert_eq!(
+                request
+                    .headers
+                    .get("accept-language")
+                    .map(|v| v.to_str().unwrap()),
+                language,
+            );
+        }
     }
 }

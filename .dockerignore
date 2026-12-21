@@ -1,0 +1,28 @@
+# Keep the build context to what the Dockerfile copies: Cargo.toml, Cargo.lock,
+# build.rs, src/, templates/, static/, settings*.toml, LICENSE and NOTICE.
+.git/
+.gitignore
+.gitattributes
+.github/
+target/
+dist/
+
+# Documentation, benchmarks, tooling and clients are not part of the image.
+bench/
+deploy/
+docs/
+examples/
+fuzz/
+index-data/
+index-docs/
+index-docs-*/
+sdk/
+site/
+tests/
+tools/
+
+# Local state that must never reach the image.
+*.log
+.env
+searxng.toml
+__pycache__/

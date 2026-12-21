@@ -110,10 +110,6 @@ impl Engine for Keenable {
     }
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 /// Accept the ISO 8601 forms the API sends; upstream silently drops invalid
 /// dates, which is what an empty result here means.
 fn published_date(value: &str) -> Option<String> {

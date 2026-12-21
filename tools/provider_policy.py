@@ -14,6 +14,13 @@ def review_for(engine: dict, policy: dict) -> dict:
 
 
 def adapter_source(root, module):
-    # These named adapters are implemented beside the ordinary Wikipedia API.
-    module = {"wikipedia_entities": "wikipedia", "wikipedia_any": "wikipedia"}.get(module, module)
+    # Named adapters whose Rust module filename differs from the settings type.
+    module = {
+        "wikipedia_entities": "wikipedia",
+        "wikipedia_any": "wikipedia",
+        "500px": "five_hundred_px",
+        "9gag": "nine_gag",
+        "1337x": "r1337x",
+        "360search_videos": "r360search_videos",
+    }.get(module, module)
     return root / "src/engines" / f"{module}.rs"

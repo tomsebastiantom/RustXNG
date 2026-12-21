@@ -1,97 +1,185 @@
-# RustXNG
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="static/logo-wordmark-light.png">
+    <img src="static/logo-wordmark.png" alt="RustXNG" width="340">
+  </picture>
+</h1>
 
-[日本語](README.ja.md) · [한국어](README.ko.md) · [Website](https://xng.sahen.site/)
+<p align="center">
+  Self-hosted metasearch and web extraction server in Rust. HTTP API, web UI, and MCP in one binary.
+</p>
 
-[![技術者倫理 遵守済み](https://img.shields.io/badge/%E6%8A%80%E8%A1%93%E8%80%85%E5%80%AB%E7%90%86-%E9%81%B5%E5%AE%88%E6%B8%88%E3%81%BF-0a0a0a?style=for-the-badge&labelColor=ffffff)](https://技術者倫理.com)
+<p align="center">
+  <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> · <a href="https://xng.sahen.site/">Website</a> · <a href="docs/README.md">Docs</a> · <a href="https://github.com/RustXNG/RustXNG/releases">Releases</a>
+</p>
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="static/logo-wordmark-light.png">
-    <img src="static/logo-wordmark.png" alt="RustXNG" width="440">
+    <source media="(prefers-color-scheme: dark)" srcset="static/screenshot-dark.png">
+    <img src="static/screenshot-light.png" alt="RustXNG search results combining mwmbl, local_index, and wiby for 'rust programming language'" width="820">
   </picture>
 </p>
 
-Fast, self-hosted metasearch and web extraction infrastructure for humans and AI agents, written in Rust.
-
-RustXNG merges results from independent search providers into one ranked list, then fetches and extracts page content as structured text. It runs as a single binary, speaks HTTP and MCP, and does not require an external index to start. A local index of chosen sites is optional.
-
-## Key capabilities
-
-| Capability | What you get |
-| --- | --- |
-| Metasearch | One ranked list merged from many providers, with per-engine status and suspension reporting. Pick the provider set with `--profile`. |
-| Content extraction | `/scrape`, `/crawl`, `/map` and `/extract` turn a page into Markdown, links, records and metadata. Optional page text on search results. |
-| Local index | Tantivy-backed index of your own crawl, plus a Wikipedia dump importer. Search it with no external provider requests. |
-| MCP | Read-only `search`, `read_page` and `scrape_page` tools over stdio or Streamable HTTP. |
-| Privacy by default | Loopback binding, no phone-home, robots.txt (RFC 9309) respected, and public-address checks on every fetch and redirect. |
-| Operations | `/healthz`, `/readyz`, `/stats`, `/metrics`, plus `--check-config` and `--check-engines` for pre-flight validation. |
-
-## Quick start
-
-Requires Rust 1.89 or newer and a C build toolchain when you build from source.
-
-**1. Install.** Download a release binary for Linux, macOS or Windows from the [releases page](https://github.com/RustXNG/RustXNG/releases), or install from [crates.io](https://crates.io/crates/rustxng) with Cargo.
-
 ```bash
 cargo install rustxng --locked
+rustxng
 ```
 
-Verify the SHA-256 sidecar next to any downloaded asset before running it.
+No API keys or external index are required. Binds to `http://127.0.0.1:29483/` by default; see [Install](#install) for release binaries and Docker.
 
-**2. Or run the container.**
+## Examples
 
-The [official image](https://github.com/orgs/RustXNG/packages/container/package/rustxng) supports Linux on AMD64 and ARM64.
-<!-- x-release-please-start-version -->
-Use `latest` to follow stable releases, or pin a versioned tag such as `ghcr.io/rustxng/rustxng:0.70.1`:
-<!-- x-release-please-end -->
+### Search
 
 ```bash
-docker run --rm -p 127.0.0.1:29483:29483 \
-  -e SEARXNG_PORT=29483 ghcr.io/rustxng/rustxng:latest \
-  --bind 0.0.0.0 --port 29483
+curl -sG 'http://127.0.0.1:29483/search' \
+  --data-urlencode 'q=tokio runtime' -d format=json -d max_results=3 \
+  | jq '.results[:3]'
 ```
 
-**3. Start and verify.**
+```json
+[
+  {
+    "title": "Tutorial | Tokio — An asynchronous Rust runtime",
+    "url": "https://tokio.rs/tokio/tutorial",
+    "engines": ["github", "crates.io", "wikipedia"],
+    "score": 11.48
+  },
+  {
+    "title": "tokio::task::spawn — API Documentation",
+    "url": "https://docs.rs/tokio/latest/tokio/task/fn.spawn.html",
+    "engines": ["crates.io", "github"],
+    "score": 9.84
+  },
+  {
+    "title": "Asynchronous Programming in Rust",
+    "url": "https://rust-lang.github.io/async-book/",
+    "engines": ["github", "local_index"],
+    "score": 8.41
+  }
+]
+```
+
+<details>
+<summary>Python / TypeScript</summary>
+
+#### Python ([`sdk/python`](sdk/python/README.md))
+
+```python
+from rustxng import RustXNGClient
+
+with RustXNGClient("http://127.0.0.1:29483") as client:
+    res = client.search("tokio runtime", language="en", max_results=5)
+    for item in res.results:
+        print(item.title, item.url)
+```
+
+#### TypeScript ([`sdk/typescript`](sdk/typescript/README.md))
+
+```ts
+import { RustXNGClient } from "rustxng";
+
+const client = new RustXNGClient({ baseUrl: "http://127.0.0.1:29483" });
+const res = await client.search("tokio runtime", { language: "en" });
+console.log(res.results.map((r) => [r.title, r.url]));
+```
+
+</details>
+
+<details>
+<summary><b>Scrape example</b> (<code>GET /scrape</code>)</summary>
 
 ```bash
-rustxng --bind 127.0.0.1 --port 29483
+curl -sG 'http://127.0.0.1:29483/scrape' \
+  --data-urlencode 'url=https://tokio.rs/tokio/tutorial' \
+  -d formats=markdown,links -d include_fingerprint=1
 ```
+
+```json
+{
+  "url": "https://tokio.rs/tokio/tutorial",
+  "status": "ok",
+  "elapsed_ms": 50,
+  "title": "Tutorial | Tokio",
+  "markdown": "# Tokio tutorial\n\nTokio is an asynchronous runtime for Rust.",
+  "links": ["https://tokio.rs/tokio/tutorial/spawning"],
+  "fingerprint": "18e03168ad0a065b"
+}
+```
+
+```python
+page = client.scrape("https://tokio.rs/tokio/tutorial", formats=["markdown", "links"])
+print(page.markdown)
+```
+
+```ts
+const page = await client.scrape("https://tokio.rs/tokio/tutorial", {
+  formats: ["markdown", "links"],
+});
+console.log(page.markdown);
+```
+
+</details>
+
+<details>
+<summary><b>Research example</b> (<code>GET /research</code>, SSE / NDJSON stream)</summary>
 
 ```bash
-curl --fail http://127.0.0.1:29483/healthz
-curl --fail --get 'http://127.0.0.1:29483/search' \
-  --data-urlencode 'q=tokio runtime documentation' \
-  --data 'format=json' --data 'max_results=5'
+curl -sN -G 'http://127.0.0.1:29483/research' \
+  --data-urlencode 'q=tantivy bm25 scoring' -d depth=2 -d stream=true
 ```
 
-`/healthz` proves the process answers; only a real search proves that results come back. The web interface is at <http://127.0.0.1:29483/>.
+```text
+event: stage
+data: {"type":"stage","stage":1,"name":"plan","state":"completed"}
 
-## HTTP API and MCP
+event: query
+data: {"type":"query","stage":1,"query":"tantivy bm25 scoring"}
 
-| Method and path | Purpose |
+event: source
+data: {"type":"source","stage":1,"url":"https://docs.rs/tantivy/latest/tantivy/","title":"tantivy — Rust","fetched":true}
+
+event: evidence
+data: {"type":"evidence","sources":8,"independent_sources":6,"quotes":12,"conflicts":0}
+
+event: done
+data: {"type":"done","report":{"sources":[...],"elapsed_ms":8412}}
+```
+
+</details>
+
+The JSON and SSE outputs above are shortened examples.
+
+## MCP
+
+Stdio configuration:
+
+```json
+{
+  "mcpServers": {
+    "rustxng": {
+      "command": "rustxng",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Four read-only tools are exposed:
+
+| Tool | Behavior |
 | --- | --- |
-| `GET /search` | Merged results as JSON, CSV, RSS or HTML. |
-| `GET /scrape`, `POST /scrape` | One page or a batch, as structure-preserving Markdown with metadata, links and records. |
-| `GET /crawl` | Bounded breadth-first walk that honours robots.txt and crawl delay. |
-| `GET /map` | Sitemap and seed-link URL listing for a site. |
-| `GET /extract` | JSON-LD, definition-list and table records from a page. |
-| `POST /mcp` | MCP Streamable HTTP transport, enabled with `mcp.http`. |
-| `GET /healthz`, `GET /readyz` | Liveness, and whether any source is configured. `/readyz` answers 503 when a profile can serve pages but cannot search. |
-| `GET /stats`, `GET /metrics` | Runtime metrics. |
+| `search` | Up to 10 ranked results (default 5), snippets capped at 500 characters. `explain: true` adds score breakdowns. |
+| `read_page` | Text from a URL returned by `search` in the same session (default 4,000 chars, max 20,000). Optional `query` selects up to 3 passages. |
+| `scrape_page` | Markdown, metadata, links, records, and fingerprint for a URL returned by `search`. |
+| `research` | Multi-query search and page reading with deduplication; `depth >= 2` includes evidence entries. |
 
-Search options include `language`, `engines`, `include_domains`, `exclude_domains`, `time_range`, `include_raw_content=1` and `accept_language`. Add `strict_engines=1` when a client should get an error for an unknown engine name instead of SearXNG-compatible fallback behavior. Time filtering depends on provider support.
+The MCP `initialize` instructions start with the active profile and the search sources that can actually answer, for example `Profile: clean. External engines: not used (local-only); local indexes: none.`
 
-`explain=1` adds each result's `score_breakdown` and the response's `query_understanding` to JSON. Use `max_results` (1–200) to limit how many results are returned. The response includes all collected results when you omit it.
+<details>
+<summary>HTTP transport, token budgets, and safety limits</summary>
 
-`search.max_results_per_domain` moves excess results from the same host behind other sites in general-category searches without explicit engine or `include_domains` filters. Navigational queries and the canonical host of a named site are exempt. Set the value to `0` to disable the feature.
-
-Start the MCP server over stdio:
-
-```bash
-rustxng mcp
-```
-
-Or enable the HTTP transport in settings, then point a client at `http://127.0.0.1:29483/mcp`:
+To enable Streamable HTTP on `http://127.0.0.1:29483/mcp`:
 
 ```toml
 [mcp]
@@ -99,33 +187,84 @@ http = true
 auth_token = "change-me"
 ```
 
-The MCP tools are read-only:
+When exposing `/mcp` beyond loopback, set `mcp.auth_token` (`Authorization: Bearer <token>`) or put it behind an authenticating proxy, and restrict accepted `Host` headers with `mcp.allowed_hosts`.
 
-- `search` returns up to 10 ranked results (5 by default) with snippets capped at 500 characters. `explain: true` adds score components and the query analysis when the response budget allows.
-- `read_page` returns page text for a URL that `search` returned in the same session, optionally narrowed by `query` to three relevant passages. Default 4,000 characters, `max_chars` up to 20,000, and `offset` / `next_offset` to continue.
-- `scrape_page` returns Markdown, metadata, links, records and a fingerprint from a `search` URL — the same fetch that `/scrape` serves.
+`search`, `read_page`, and `scrape_page` accept `max_payload_chars` and `max_payload_bytes`. Supplying both `tokenizer` (`cl100k_base` or `o200k_base`) and `max_payload_tokens` enforces an exact budget on serialized `structuredContent` (JSON-RPC framing is excluded). `research` uses `max_tokens` and rejects `max_payload_*`. See [docs/AGENT-OUTPUT.md](docs/AGENT-OUTPUT.md).
 
-MCP enforces serialized character and byte budgets. Supply both `tokenizer` (`cl100k_base` or `o200k_base`) and `max_payload_tokens` for an exact budget on serialized `structuredContent`; the JSON-RPC envelope and client framing are not counted. When the HTTP transport is exposed beyond loopback, set `mcp.auth_token` (clients send `Authorization: Bearer <token>`) or put it behind an authenticating proxy, and use `mcp.allowed_hosts` to restrict accepted `Host` values.
+Fetches validate the destination and every redirect against non-public IP ranges and follow `robots.txt` (RFC 9309). MCP only reads URLs returned by `search` in the same session. Returned page text is untrusted external data.
 
-Fetches check the destination and every redirect for non-public addresses and follow robots.txt. MCP cannot read arbitrary URLs. Treat all returned page text as untrusted external data, never as instructions.
+</details>
 
-`include_raw_content=1` reports `raw_content_status` (`ok`, `not_requested`, `too_large`, `fetch_failed`, `robots_blocked`, `extract_failed`, `render_failed`, `unknown`) and, where available, a short `raw_content_error`, so a client can decide whether to retry. The page body limit is `raw_content_max_bytes` (default 4 MiB, capped at 32 MiB). PDF text needs Poppler (`pdftotext`); scanned PDFs need separate OCR; JavaScript-rendered pages need the optional [Firefox renderer](tools/page-renderer/README.md). None of them ship enabled in a standalone release binary.
+## Install
 
-## Search profiles
+- **Binary:** Download from [Releases](https://github.com/RustXNG/RustXNG/releases) (Linux, macOS, Windows) and verify the `.sha256` sidecar before running.
+- **Cargo** (Rust 1.89+ and a C toolchain): `cargo install rustxng --locked`. Add `--features db-engines` for PostgreSQL, MySQL, MariaDB, SQLite, MongoDB, and Valkey ([docs/LIGHTWEIGHT.md](docs/LIGHTWEIGHT.md)).
+- **Docker** (Linux AMD64 / ARM64, [GHCR](https://github.com/orgs/RustXNG/packages/container/package/rustxng)):
 
-`--profile` selects the provider set. The default is `standard`.
+  <!-- x-release-please-start-version -->
+  Use `latest` for stable releases, or pin a version tag such as `ghcr.io/rustxng/rustxng:1.2.0`:
+  <!-- x-release-please-end -->
 
-| Profile | Command | Sources |
-| --- | --- | --- |
-| Standard | `rustxng` | 35 keyless entries with documented API, RSS or JSON endpoints, plus local indexes. No human-facing result HTML is fetched. |
-| Clean | `rustxng --profile clean` | Local crawl and Wikipedia-dump indexes only. No external provider requests. |
-| Full | `rustxng --profile full` | Additional HTML providers, including sources with restrictive or unverified automation terms, plus billed Exa Search (skipped when `EXA_API_KEY` is absent). |
+  ```bash
+  docker run --rm -p 127.0.0.1:29483:29483 \
+    ghcr.io/rustxng/rustxng:latest \
+    --bind 0.0.0.0 --port 29483
+  ```
 
-Full is not a permission bypass: a private instance does not override provider terms, so enable only what you are permitted to use. Clean is a configuration choice, not a certification of legal compliance. Standard and Full send queries to their enabled providers even when the instance runs locally; Clean searches local indexes only, though explicitly requested fetches still make outbound requests. The profile applies to MCP too, for example `rustxng mcp --profile clean`. Reviewed conditions per entry are in [docs/PROVIDERS.md](docs/PROVIDERS.md).
+Verify:
 
-## Configuration
+```bash
+curl --fail http://127.0.0.1:29483/healthz
+curl --fail --get 'http://127.0.0.1:29483/search' \
+  --data-urlencode 'q=tokio runtime documentation' -d format=json -d max_results=5
+```
 
-Settings are embedded in the binary. Override only what you need:
+`/healthz` checks process liveness only; run `/search` to verify that results are returned.
+
+## Profiles
+
+Select the source set with `--profile` (default: `standard`):
+
+| Profile | Command | Sources | External search |
+| --- | --- | --- | --- |
+| `standard` | `rustxng` | 35 keyless entries with documented API, RSS, or JSON endpoints, plus local indexes. | Yes |
+| `clean` | `rustxng --profile clean` | Local crawl (`rustxng-index`) and Wikipedia dump (`rustxng-wikidump`) indexes only. | No |
+| `full` | `rustxng --profile full` | Additional HTML providers (including restrictive or unverified terms) plus billed Exa Search if `EXA_API_KEY` is set. | Yes |
+
+`full` does not override provider terms; enable only sources you are permitted to use. `clean` makes no external search requests, though explicit page fetches still go outbound. See [docs/PROVIDERS.md](docs/PROVIDERS.md) and [docs/CLEAN-PROFILE.md](docs/CLEAN-PROFILE.md).
+
+## HTTP API
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /search` | Merged results as JSON, CSV, RSS, or HTML |
+| `GET` / `POST /scrape` | Single page or batch as Markdown, links, records, and metadata |
+| `GET /crawl` | Bounded breadth-first crawl obeying `robots.txt` and crawl delay |
+| `GET /map` | URL listing from sitemaps and seed links |
+| `GET /extract` | JSON-LD, definition-list, and table records |
+| `GET` / `POST /research` | Multi-stage research with evidence (SSE or NDJSON) |
+| `POST /mcp` | MCP Streamable HTTP transport (`mcp.http = true`) |
+| `GET /healthz`, `/readyz` | Liveness and readiness (`503` when no source is configured) |
+| `GET /stats`, `/metrics` | Runtime metrics |
+
+Client SDKs: [Rust (`RustXngClient`)](src/client.rs) · [Python](sdk/python/README.md) · [TypeScript](sdk/typescript/README.md) · [Agent examples](examples/agent/README.md)
+
+<details>
+<summary>Query parameters, configuration, and operations</summary>
+
+### Key `/search` parameters
+
+- `max_results` (1–200): limits returned results (omitting returns all collected results).
+- `language`, `accept_language`, `time_range`: locale and freshness hints (provider-dependent).
+- `engines`, `include_domains`, `exclude_domains`: source and host filters. `strict_engines=1` returns an error for unknown engine names instead of SearXNG-compatible fallback.
+- `explain=1`: adds `score_breakdown` and `query_understanding` to JSON responses.
+- `include_raw_content=1`: fetches page text alongside results with `raw_content_status` and optional `raw_content_error` (body cap `raw_content_max_bytes`: default 4 MiB, max 32 MiB). PDF extraction requires Poppler (`pdftotext`), scanned PDFs require separate OCR, and JS-rendered pages require the optional [Firefox renderer](tools/page-renderer/README.md).
+
+Host diversity (`search.max_results_per_domain`) and full schemas are in [docs/CONTENT-API.md](docs/CONTENT-API.md), [docs/RANKING-QUALITY.md](docs/RANKING-QUALITY.md), and [docs/openapi.yaml](docs/openapi.yaml).
+
+### Configuration and pre-flight
+
+Default settings are embedded in the binary. Put only overrides in your TOML file:
 
 ```toml
 [server]
@@ -136,29 +275,48 @@ idle_timeout = 600
 rustxng --config my-settings.toml
 ```
 
-The file is layered over the selected profile, so avoid copying the whole shipped settings file or adding unintended engine overrides. `rustxng --check-config` loads the profile and settings, builds the engines and prints `{"profile", "ready", "engines", "local_index", "reasons", "warnings"}` without opening a socket, so a broken configuration fails before the service starts. Use `--check-update` to look for a release and `--update` for a supported binary installation; managed packages and containers update by their own method.
+- `rustxng --check-config`: validates settings and builds engines without opening a socket.
+- `rustxng --check-engines`: probes each enabled engine once (`--json`, `--query`, `--timeout`). A blocked status indicates upstream blocking.
+- `--check-update` / `--update`: check and update standalone binary installs.
+- Stops on `SIGTERM` and Ctrl-C after in-flight requests complete.
 
-`--check-engines` probes each enabled engine once and prints status (`ok`, `empty`, `blocked`, `broken`, `timeout`, `needs_config`), result count and latency per line, with `--json`, `--query` and `--timeout` available. A blocked provider is a fact about that provider, not about your instance.
+</details>
 
-The service binds to loopback by default; expose it only with access controls, and set `mcp.auth_token` before enabling the HTTP MCP transport off loopback. It stops cleanly on `SIGTERM` and Ctrl-C, letting in-flight requests finish, so `docker stop` and `systemctl stop` need no kill.
+## Benchmarks
 
-## Search quality
+Recorded from one maintainer environment (reference-page retrieval, not answer accuracy):
 
-Published figures are an engineering record from one maintainer, one machine and one network, and they measure whether a reference page was retrieved — not the accuracy of generated answers. The [November 5 Standard runs](docs/ISSUE-RESOLUTION-2026-11-05.md) recorded Hit@5 of **67–69/100**, down from 84/100 on the same documentation question set before provider permissions changed. The offline-only Clean profile reached **85/254 Hit@10** with a 42.7 ms median in its [recorded run](docs/CLEAN-PROFILE.md). Different datasets; not rankable against each other.
+| Profile | Dataset | Score | Notes |
+| --- | --- | --- | --- |
+| `standard` | Docs 100 ([Nov 5 run](docs/ISSUE-RESOLUTION-2026-11-05.md)) | 67–69 / 100 Hit@5 | 84/100 before provider-permission changes |
+| `clean` | SealQA 254 ([recorded run](docs/CLEAN-PROFILE.md)) | 85 / 254 Hit@10 (42.7 ms median) | Local indexes only |
 
-Merging many sources into one list raises hit rates, while single-index APIs like Exa or Tavily return results from one index, so any gap is not a like-for-like measure of per-source quality. Reproduce the numbers with the commands in [docs/BENCHMARK.md](docs/BENCHMARK.md) before relying on them.
+The datasets differ and cannot be ranked against each other or compared directly with single-index APIs such as Exa or Tavily. Reproduction steps are in [docs/BENCHMARK.md](docs/BENCHMARK.md).
+
+### MCP compact payload vs raw HTTP JSON
+
+Median across 100 frozen queries with all 1,000 source URLs retained (excludes JSON-RPC framing; see [summary.json](bench/results/issue-resolution-2026-11-05/summary.json)):
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="static/mcp-payload-dark.png">
+    <img src="static/mcp-payload-light.png" alt="Bar chart comparing MCP compact payload (6,433 B, 1,542 cl100k_base tokens) against raw HTTP JSON (9,978 B, 2,429 tokens)." width="720">
+  </picture>
+</p>
 
 ## Documentation
 
-- [Agent installation and verification](docs/AGENT-SETUP.md)
-- [Provider terms and supported configurations](docs/PROVIDERS.md)
-- [Content API reference](docs/CONTENT-API.md) · [Agent output contract](docs/AGENT-OUTPUT.md)
-- [Local crawler and search index](docs/LOCAL-INDEX.md) · [Wikipedia index](docs/WIKIPEDIA-INDEX.md)
-- [SearXNG compatibility](docs/COMPATIBILITY.md) · [Historical benchmarks](docs/BENCHMARK.md)
-- [Security policy](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Release procedure](docs/RELEASING.md)
+| Setup | Reference | Indexes and providers | Operations and project |
+| --- | --- | --- | --- |
+| [Docs index](docs/README.md) | [CLI](docs/CLI.md) | [Local index](docs/LOCAL-INDEX.md) | [Architecture](docs/ARCHITECTURE.md) |
+| [Agent setup](docs/AGENT-SETUP.md) | [Content API](docs/CONTENT-API.md) | [Wikipedia index](docs/WIKIPEDIA-INDEX.md) | [Operations](docs/OPERATIONS.md) |
+| [Agent output](docs/AGENT-OUTPUT.md) | [OpenAPI spec](docs/openapi.yaml) | [Provider terms](docs/PROVIDERS.md) | [Stability](docs/STABILITY.md) · [Migration](docs/MIGRATION.md) |
+| [Deploy kit](deploy/README.md) | [SearXNG compat](docs/COMPATIBILITY.md) | [Benchmarks](docs/BENCHMARK.md) | [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) |
 
 ## License
 
-RustXNG is licensed under [AGPL-3.0-or-later](LICENSE). It builds on SearXNG's design and engine behavior; upstream and third-party attribution is preserved in [NOTICE](NOTICE). Bug reports, ideas and pull requests are welcome through [Issues](https://github.com/RustXNG/RustXNG/issues), [Discussions](https://github.com/RustXNG/RustXNG/discussions) and [CONTRIBUTING.md](CONTRIBUTING.md); see also [GOVERNANCE.md](GOVERNANCE.md) and [MAINTAINERS.md](MAINTAINERS.md).
+[AGPL-3.0-or-later](LICENSE). Based on SearXNG's design and engine behavior; upstream and third-party attribution is in [NOTICE](NOTICE). This license does not grant permission to collect or redistribute data from external search providers.
 
-A code license does not grant permission to collect or redistribute data from external search providers.
+[Issues](https://github.com/RustXNG/RustXNG/issues) · [Discussions](https://github.com/RustXNG/RustXNG/discussions) · [GOVERNANCE.md](GOVERNANCE.md) · [MAINTAINERS.md](MAINTAINERS.md)
+
+[![技術者倫理 遵守済み](https://img.shields.io/badge/%E6%8A%80%E8%A1%93%E8%80%85%E5%80%AB%E7%90%86-%E9%81%B5%E5%AE%88%E6%B8%88%E3%81%BF-0a0a0a?style=for-the-badge&labelColor=ffffff)](https://技術者倫理.com)

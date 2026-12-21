@@ -23,7 +23,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Stable version tag, e.g. v0.27.0'
+        description: 'Version tag, e.g. v0.80.0 or v1.0.0-rc.1'
         required: true
         type: string
       source_ref:
@@ -55,6 +55,7 @@ concurrency:
 
 jobs:
   plan:
+    if: ${{ !contains(github.ref_name, '-fork') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -246,12 +247,28 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.sha }}
           path: source
+      - name: Find published assets
+        id: existing
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          expected_pre=$(python3 tools/release_tools.py is-prerelease --tag "$RELEASE_TAG")
+          if gh release view "$RELEASE_TAG" --json isDraft,isPrerelease,assets > "$RUNNER_TEMP/release.json" 2>/dev/null &&
+             jq -e --argjson pre "$expected_pre" '.isDraft == false and .isPrerelease == $pre and (.assets | length > 0)' "$RUNNER_TEMP/release.json" > /dev/null; then
+            gh release download "$RELEASE_TAG" --dir dist
+            test "$(find dist -maxdepth 1 -type f -printf . | wc -c)" = "$(jq '.assets | length' "$RUNNER_TEMP/release.json")"
+            echo 'published=true' >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.existing.outputs.published != 'true'
         with:
           pattern: binary-*
           merge-multiple: true
           path: dist
-      - name: Verify complete asset set
+      - name: Verify built assets
+        if: steps.existing.outputs.published != 'true'
         env:
           TARGETS: ${{ needs.plan.outputs.targets }}
           SOURCE_SHA: ${{ needs.plan.outputs.sha }}
@@ -261,45 +278,94 @@ jobs:
           read -r -a targets <<< "$TARGETS"
           python3 tools/release_tools.py manifest --tag "$RELEASE_TAG" --sha "$SOURCE_SHA" --targets "${targets[@]}"
           python3 tools/release_tools.py notes --root source --tag "$RELEASE_TAG" > "$RUNNER_TEMP/notes.md"
+      # Supply chain: a CycloneDX SBOM of the release artifacts and an
+      # aggregate SHA256SUMS over everything that ships. Both are uploaded
+      # with the release and covered by the provenance attestation below.
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        if: steps.existing.outputs.published != 'true'
+        with:
+          upload-release-assets: false
+          upload-artifact: false
+          path: dist/
+          format: cyclonedx-json
+          output-file: dist/SBOM.cdx.json
+      - name: Generate aggregate SHA256SUMS
+        if: steps.existing.outputs.published != 'true'
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\0' |
+              LC_ALL=C sort -z | xargs -0 sha256sum
+          ) > "$RUNNER_TEMP/SHA256SUMS.tmp"
+          mv "$RUNNER_TEMP/SHA256SUMS.tmp" dist/SHA256SUMS
+          cat dist/SHA256SUMS
       - id: stage
         if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ needs.plan.outputs.sha }}
           TARGETS: ${{ needs.plan.outputs.targets }}
+          PUBLISHED: ${{ steps.existing.outputs.published }}
         run: |
           set -euo pipefail
-          if gh release view "$RELEASE_TAG" --json isDraft > "$RUNNER_TEMP/release.json" 2>/dev/null; then
-            if [ "$(jq -r .isDraft "$RUNNER_TEMP/release.json")" = false ]; then
-              mkdir -p "$RUNNER_TEMP/published"
-              gh release download "$RELEASE_TAG" --dir "$RUNNER_TEMP/published" 2>/dev/null || true
-              if [ -n "$(find "$RUNNER_TEMP/published" -type f -print -quit)" ]; then
-                read -r -a targets <<< "$TARGETS"
-                python3 tools/release_tools.py verify --tag "$RELEASE_TAG" --dist "$RUNNER_TEMP/published" --sha "$SOURCE_SHA" --targets "${targets[@]}"
-                rm -f dist/release-manifest.json
-                cp "$RUNNER_TEMP/published/"* dist/
-                echo 'published=true' >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
-              # release-please publishes the release before this job runs,
-              # so a first pass can find it published but still assetless.
-              # No published bytes exist to protect yet: fall through and
-              # stage the built assets instead of failing the release.
-              echo 'Release is published but has no assets; staging the built assets.' >&2
-            fi
-          else
-            gh release create "$RELEASE_TAG" --draft --target "$SOURCE_SHA" --title "RustXNG $RELEASE_TAG" --notes-file "$RUNNER_TEMP/notes.md"
-          fi
-          # Rebuilds can replace draft bytes; published bytes are never overwritten.
-          gh release edit "$RELEASE_TAG" --target "$SOURCE_SHA" --notes-file "$RUNNER_TEMP/notes.md"
-          gh release upload "$RELEASE_TAG" dist/* --clobber
-          mkdir -p "$RUNNER_TEMP/verify"
-          gh release download "$RELEASE_TAG" --dir "$RUNNER_TEMP/verify"
           read -r -a targets <<< "$TARGETS"
-          python3 tools/release_tools.py verify --tag "$RELEASE_TAG" --dist "$RUNNER_TEMP/verify" --sha "$SOURCE_SHA" --targets "${targets[@]}"
+
+          verify_download() {
+            local downloaded="$1" legacy require_supply_chain
+            legacy=$(mktemp -d)
+            require_supply_chain=$(python3 tools/release_tools.py requires-supply-chain --tag "$RELEASE_TAG")
+            (
+              cd "$downloaded"
+              if [ "$require_supply_chain" = true ] || [ "$PUBLISHED" != true ]; then
+                test -s SBOM.cdx.json
+                diff -u SHA256SUMS <(
+                  find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\0' |
+                    LC_ALL=C sort -z | xargs -0 sha256sum
+                )
+              else
+                if [ -f SBOM.cdx.json ]; then
+                  test -s SBOM.cdx.json
+                fi
+                if [ -f SHA256SUMS ]; then
+                  diff -u SHA256SUMS <(
+                    find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\0' |
+                      LC_ALL=C sort -z | xargs -0 sha256sum
+                  )
+                fi
+              fi
+            )
+            find "$downloaded" -maxdepth 1 -type f ! -name SHA256SUMS ! -name SBOM.cdx.json \
+              -exec cp -t "$legacy" -- {} +
+            python3 tools/release_tools.py verify --tag "$RELEASE_TAG" --dist "$legacy" --sha "$SOURCE_SHA" --targets "${targets[@]}"
+          }
+
+          if [ "$PUBLISHED" = true ]; then
+            verify_download dist
+            echo 'published=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! jq -e '.isDraft != null' "$RUNNER_TEMP/release.json" > /dev/null; then
+            gh release create "$RELEASE_TAG" --draft --target "$SOURCE_SHA" --title "RustXNG $RELEASE_TAG" --notes-file "$RUNNER_TEMP/notes.md"
+            upload_flags=()
+          elif jq -e '.isDraft' "$RUNNER_TEMP/release.json" > /dev/null; then
+            upload_flags=(--clobber)
+          else
+            # An assetless published release can be populated once.
+            upload_flags=()
+          fi
+          gh release edit "$RELEASE_TAG" --target "$SOURCE_SHA" --title "RustXNG $RELEASE_TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          downloaded=$(mktemp -d)
+          gh release upload "$RELEASE_TAG" dist/* "${upload_flags[@]}"
+          gh release download "$RELEASE_TAG" --dir "$downloaded"
+          verify_download "$downloaded"
+          cmp dist/SHA256SUMS "$downloaded/SHA256SUMS"
           echo 'published=false' >> "$GITHUB_OUTPUT"
+      # Provenance attestation covers every release artifact (binaries,
+      # per-target checksums, manifest, SBOM and the aggregate SHA256SUMS)
+      # on every release run — a dispatched release on an older ref must be
+      # attested too, so there is no sha equality skip here.
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        if: ${{ !inputs.dry_run && steps.stage.outputs.published != 'true' && needs.plan.outputs.sha == github.sha }}
         with:
           subject-path: dist/*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -313,6 +379,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     uses: ./.github/workflows/docker.yml
     with:
       tag: ${{ inputs.tag || github.ref_name }}
@@ -322,6 +390,9 @@ jobs:
   publish:
     needs: [plan, stage, container]
     if: ${{ always() && !inputs.dry_run && needs.stage.result == 'success' && (needs.container.result == 'success' || needs.stage.outputs.published == 'true') }}
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -344,6 +415,27 @@ jobs:
           PUBLISHED: ${{ needs.stage.outputs.published }}
         run: |
           set -euo pipefail
+          verify_container() {
+            image="${IMAGE:-ghcr.io/${GITHUB_REPOSITORY,,}}"
+            if [ -z "$DIGEST" ]; then
+              DIGEST=$(docker buildx imagetools inspect "$image:${RELEASE_TAG#v}" | awk '/^Digest:/ {print $2; exit}')
+            fi
+            [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+            docker pull "$image@$DIGEST"
+            revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image@$DIGEST")
+            test "$revision" = "$SOURCE_SHA"
+            bash tools/smoke_container.sh "$image@$DIGEST" "${RELEASE_TAG#v}"
+          }
+
+          prerelease=$(python3 tools/release_tools.py is-prerelease --tag "$RELEASE_TAG")
+          if [ "$prerelease" = true ]; then
+            verify_container
+            if [ "$PUBLISHED" != true ]; then
+              gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
+            fi
+            echo 'Pre-release verified and published; stable image aliases are unchanged.'
+            exit 0
+          fi
           current=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
           promote=$(python3 tools/release_tools.py promote --tag "$RELEASE_TAG" --current-tag "$current")
           if [ "$promote" != true ]; then
@@ -351,15 +443,7 @@ jobs:
             echo 'Historical release verified; stable image aliases are unchanged.'
             exit 0
           fi
-          image="${IMAGE:-ghcr.io/${GITHUB_REPOSITORY,,}}"
-          if [ -z "$DIGEST" ]; then
-            DIGEST=$(docker buildx imagetools inspect "$image:${RELEASE_TAG#v}" | awk '/^Digest:/ {print $2; exit}')
-          fi
-          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
-          docker pull "$image@$DIGEST"
-          revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image@$DIGEST")
-          test "$revision" = "$SOURCE_SHA"
-          bash tools/smoke_container.sh "$image@$DIGEST" "${RELEASE_TAG#v}"
+          verify_container
           if [ "$PUBLISHED" != true ]; then gh release edit "$RELEASE_TAG" --draft=false --latest; fi
           minor="${RELEASE_TAG%.*}"
           docker buildx imagetools create --tag "$image:latest" --tag "$image:${minor#v}" "$image@$DIGEST"
@@ -379,6 +463,25 @@ jobs:
           ref: ${{ needs.plan.outputs.sha }}
           path: source
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - name: Packaging check before publish
+        working-directory: source
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          # Inspect the packaged file set: sources in, build output and VCS
+          # internals out.
+          cargo package --list > "$RUNNER_TEMP/package-list.txt"
+          if grep -Eq '(^|/)target/|(^|/)\.git(/|$)' "$RUNNER_TEMP/package-list.txt"; then
+            echo 'packaged file list contains build output or VCS files' >&2
+            exit 1
+          fi
+          grep -q '^Cargo\.toml$' "$RUNNER_TEMP/package-list.txt"
+          grep -q '^src/' "$RUNNER_TEMP/package-list.txt"
+          grep -q '^settings\.toml$' "$RUNNER_TEMP/package-list.txt"
+          # Assemble the .crate without re-running the build (CI already ran
+          # the full test suite on this exact commit).
+          cargo package --locked --no-verify
+          test -s "target/package/rustxng-$version.crate"
       - name: Publish the release commit to crates.io
         working-directory: source
         env:

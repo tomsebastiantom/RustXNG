@@ -1,45 +1,47 @@
 name: Maintainer participation / メンテナー参加
-description: "担当領域と参加方法の相談。申請だけで権限は付与されません。"
+description: "Discuss an area to maintain. Applying does not grant access by itself. / 担当領域と参加方法の相談。申請だけで権限は付与されません。"
 title: "[Maintainer] "
 labels: [community]
 body:
   - type: markdown
     attributes:
       value: |
+        Read GOVERNANCE.md and MAINTAINERS.md first.
+        Do not post a personal email address, secrets or access tokens; GitHub is enough.
         GOVERNANCE.md と MAINTAINERS.md を先にお読みください。
         個人のメール・秘密情報・認証トークンは記載しないでください。GitHub上で相談できます。
   - type: input
     id: account
     attributes:
       label: "GitHub account"
-      description: "招待対象の確認に使うGitHubユーザー名（SNSの表示名ではありません）"
+      description: "The username to invite, not a display name from another network / 招待対象の確認に使うGitHubユーザー名（SNSの表示名ではありません）"
     validations:
       required: true
   - type: textarea
     id: area
     attributes:
-      label: "担当したい領域 / Proposed area"
-      placeholder: "エンジン、Linux ARM、ドキュメント、ベンチ、セキュリティ、CIなど"
+      label: "Area you want to maintain / 担当したい領域"
+      placeholder: "Engines, Linux ARM, documentation, benchmarks, security, CI / エンジン、Linux ARM、ドキュメント、ベンチ、セキュリティ、CI など"
     validations:
       required: true
   - type: textarea
     id: experience
     attributes:
-      label: "関連する貢献・経験 / Relevant work"
-      description: "このプロジェクトや他の公開活動へのリンク。コミット数による選考ではありません。"
+      label: "Relevant contributions and experience / 関連する貢献・経験"
+      description: "Links to work here or in public. Commit count is not the selection criterion. / このプロジェクトや他の公開活動へのリンク。コミット数による選考ではありません。"
     validations:
       required: true
   - type: textarea
     id: availability
     attributes:
-      label: "参加できる範囲 / Availability and responsibilities"
-      description: "無理のない参加頻度、レビューや保守でできることを記載してください。"
+      label: "Availability and responsibilities / 参加できる範囲"
+      description: "A sustainable cadence and what you can review or maintain / 無理のない参加頻度、レビューや保守でできることを記載してください。"
     validations:
       required: true
   - type: checkboxes
     id: agreement
     attributes:
-      label: "確認"
+      label: "Confirmation / 確認"
       options:
-        - label: GOVERNANCE.mdとCODE_OF_CONDUCT.mdを読みました。権限付与は別途オーナーの判断と招待が必要なことを理解しています。
+        - label: "I read GOVERNANCE.md and CODE_OF_CONDUCT.md, and I understand that access needs a separate owner decision and invitation. / GOVERNANCE.mdとCODE_OF_CONDUCT.mdを読みました。権限付与は別途オーナーの判断と招待が必要なことを理解しています。"
           required: true

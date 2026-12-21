@@ -1,97 +1,183 @@
-# RustXNG
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="static/logo-wordmark-light.png">
+    <img src="static/logo-wordmark.png" alt="RustXNG" width="340">
+  </picture>
+</h1>
 
-[English](README.md) · [한국어](README.ko.md) · [ウェブサイト](https://xng.sahen.site/)
+<p align="center">
+  Rust 製のセルフホスト型メタ検索・Web 抽出サーバー。単一バイナリで HTTP API・Web UI・MCP を提供します。
+</p>
 
-[![技術者倫理 遵守済み](https://img.shields.io/badge/%E6%8A%80%E8%A1%93%E8%80%85%E5%80%AB%E7%90%86-%E9%81%B5%E5%AE%88%E6%B8%88%E3%81%BF-0a0a0a?style=for-the-badge&labelColor=ffffff)](https://技術者倫理.com)
+<p align="center">
+  <a href="README.md">English</a> · <a href="README.ko.md">한국어</a> · <a href="https://xng.sahen.site/">ウェブサイト</a> · <a href="docs/README.md">ドキュメント</a> · <a href="https://github.com/RustXNG/RustXNG/releases">Releases</a>
+</p>
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="static/logo-wordmark-light.png">
-    <img src="static/logo-wordmark.png" alt="RustXNG" width="440">
+    <source media="(prefers-color-scheme: dark)" srcset="static/screenshot-dark.png">
+    <img src="static/screenshot-light.png" alt="rust programming language で検索した RustXNG の結果画面（mwmbl・local_index・wiby を統合表示）" width="820">
   </picture>
 </p>
 
-人とAIエージェントのための、Rustで書かれたセルフホスト型メタ検索・本文抽出基盤です。
-
-RustXNGは複数の検索サービスの結果を1つの順位リストに統合し、ページの本文を構造化テキストとして取り出します。単一のバイナリで動作し、HTTPとMCPの両方で利用でき、起動に外部の索引は要りません。必要なサイトのローカル索引は任意で追加できます。
-
-## 主な機能
-
-| 機能 | 内容 |
-| --- | --- |
-| メタ検索 | 複数の検索元の結果を1つの順位リストに統合し、検索元ごとの状態と休止を報告します。検索元の構成は`--profile`で選びます。 |
-| 本文抽出 | `/scrape`、`/crawl`、`/map`、`/extract`でページをMarkdown、リンク、構造化レコード、メタデータに変換します。検索結果に本文を付けることもできます。 |
-| ローカル索引 | 自分でクロールしたサイトをTantivyの索引にし、Wikipediaダンプも取り込めます。外部への検索は発生しません。 |
-| MCP | `search`、`read_page`、`scrape_page`の読み取り専用ツールをstdioとStreamable HTTPで提供します。 |
-| 既定でプライバシー重視 | ループバックにのみ接続し、外部への通報は行いません。robots.txt（RFC 9309）に従い、取得先とリダイレクトのたびに接続先アドレスを検査します。 |
-| 運用 | `/healthz`、`/readyz`、`/stats`、`/metrics`に加え、起動前の確認に`--check-config`と`--check-engines`を用意しています。 |
-
-## 使い始める
-
-ソースからビルドする場合はRust 1.89以降とCのビルド環境が必要です。
-
-**1. 導入。** [Releases](https://github.com/RustXNG/RustXNG/releases)からLinux、macOS、Windows向けのバイナリを入手するか、Cargoで[crates.io](https://crates.io/crates/rustxng)からインストールします。
-
 ```bash
 cargo install rustxng --locked
+rustxng
 ```
 
-ダウンロードしたファイルは、実行前に同じ場所に公開されているSHA-256チェックサムと照合してください。
+API キーや外部索引は不要です。既定で `http://127.0.0.1:29483/` にバインドします。配布バイナリと Docker は [インストール](#インストール) を参照してください。
 
-**2. コンテナで起動する場合。**
+## 使用例
 
-[公式イメージ](https://github.com/orgs/RustXNG/packages/container/package/rustxng)はLinuxのAMD64とARM64に対応しています。
-<!-- x-release-please-start-version -->
-最新の安定版を使う場合は`latest`を、版を固定する場合は`ghcr.io/rustxng/rustxng:0.70.1`を指定します。
-<!-- x-release-please-end -->
+### 検索
 
 ```bash
-docker run --rm -p 127.0.0.1:29483:29483 \
-  -e SEARXNG_PORT=29483 ghcr.io/rustxng/rustxng:latest \
-  --bind 0.0.0.0 --port 29483
+curl -sG 'http://127.0.0.1:29483/search' \
+  --data-urlencode 'q=tokio runtime' -d format=json -d max_results=3 \
+  | jq '.results[:3]'
 ```
 
-**3. 起動と確認。**
+```json
+[
+  {
+    "title": "Tutorial | Tokio — An asynchronous Rust runtime",
+    "url": "https://tokio.rs/tokio/tutorial",
+    "engines": ["github", "crates.io", "wikipedia"],
+    "score": 11.48
+  },
+  {
+    "title": "tokio::task::spawn — API Documentation",
+    "url": "https://docs.rs/tokio/latest/tokio/task/fn.spawn.html",
+    "engines": ["crates.io", "github"],
+    "score": 9.84
+  },
+  {
+    "title": "Asynchronous Programming in Rust",
+    "url": "https://rust-lang.github.io/async-book/",
+    "engines": ["github", "local_index"],
+    "score": 8.41
+  }
+]
+```
+
+<details>
+<summary>Python / TypeScript</summary>
+
+#### Python ([`sdk/python`](sdk/python/README.md))
+
+```python
+from rustxng import RustXNGClient
+
+with RustXNGClient("http://127.0.0.1:29483") as client:
+    res = client.search("tokio runtime", language="ja", max_results=5)
+    for item in res.results:
+        print(item.title, item.url)
+```
+
+#### TypeScript ([`sdk/typescript`](sdk/typescript/README.md))
+
+```ts
+import { RustXNGClient } from "rustxng";
+
+const client = new RustXNGClient({ baseUrl: "http://127.0.0.1:29483" });
+const res = await client.search("tokio runtime", { language: "ja" });
+console.log(res.results.map((r) => [r.title, r.url]));
+```
+
+</details>
+
+<details>
+<summary><b>抽出の例</b>（<code>GET /scrape</code>）</summary>
 
 ```bash
-rustxng --bind 127.0.0.1 --port 29483
+curl -sG 'http://127.0.0.1:29483/scrape' \
+  --data-urlencode 'url=https://tokio.rs/tokio/tutorial' \
+  -d formats=markdown,links -d include_fingerprint=1
 ```
+
+```json
+{
+  "url": "https://tokio.rs/tokio/tutorial",
+  "status": "ok",
+  "elapsed_ms": 50,
+  "title": "Tutorial | Tokio",
+  "markdown": "# Tokio tutorial\n\nTokio is an asynchronous runtime for Rust.",
+  "links": ["https://tokio.rs/tokio/tutorial/spawning"],
+  "fingerprint": "18e03168ad0a065b"
+}
+```
+
+```python
+page = client.scrape("https://tokio.rs/tokio/tutorial", formats=["markdown", "links"])
+print(page.markdown)
+```
+
+```ts
+const page = await client.scrape("https://tokio.rs/tokio/tutorial", {
+  formats: ["markdown", "links"],
+});
+console.log(page.markdown);
+```
+
+</details>
+
+<details>
+<summary><b>調査の例</b>（<code>GET /research</code>、SSE / NDJSON ストリーム）</summary>
 
 ```bash
-curl --fail http://127.0.0.1:29483/healthz
-curl --fail --get 'http://127.0.0.1:29483/search' \
-  --data-urlencode 'q=tokio runtime documentation' \
-  --data 'format=json' --data 'max_results=5'
+curl -sN -G 'http://127.0.0.1:29483/research' \
+  --data-urlencode 'q=tantivy bm25 scoring' -d depth=2 -d stream=true
 ```
 
-`/healthz`はプロセスが応答することだけを示します。結果が返るかどうかは実際の検索で確かめてください。ブラウザー画面は<http://127.0.0.1:29483/>です。
+```text
+event: stage
+data: {"type":"stage","stage":1,"name":"plan","state":"completed"}
 
-## HTTP APIとMCP
+event: query
+data: {"type":"query","stage":1,"query":"tantivy bm25 scoring"}
 
-| メソッドとパス | 用途 |
+event: source
+data: {"type":"source","stage":1,"url":"https://docs.rs/tantivy/latest/tantivy/","title":"tantivy — Rust","fetched":true}
+
+event: evidence
+data: {"type":"evidence","sources":8,"independent_sources":6,"quotes":12,"conflicts":0}
+
+event: done
+data: {"type":"done","report":{"sources":[...],"elapsed_ms":8412}}
+```
+
+</details>
+
+上記の JSON と SSE 出力は省略した例です。
+
+## MCP
+
+stdio の設定例:
+
+```json
+{
+  "mcpServers": {
+    "rustxng": {
+      "command": "rustxng",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+提供するツールは読み取り専用の 4 種です。
+
+| ツール | 動作 |
 | --- | --- |
-| `GET /search` | 統合した検索結果をJSON、CSV、RSS、HTMLで返します。 |
-| `GET /scrape`、`POST /scrape` | 1ページまたは複数ページを、構造を保ったMarkdownとメタデータ、リンク、レコードとして返します。 |
-| `GET /crawl` | robots.txtと取得間隔を守り、件数を限定した幅優先クロールを行います。 |
-| `GET /map` | サイトのsitemapとシードリンクのURL一覧を返します。 |
-| `GET /extract` | ページからJSON-LD、定義リスト、表のレコードを抽出します。 |
-| `POST /mcp` | MCPのStreamable HTTPトランスポートです。`mcp.http`で有効にします。 |
-| `GET /healthz`、`GET /readyz` | 稼働確認と、検索元が構成されているかの確認。`/readyz`はページを配信できても検索できない構成で503を返します。 |
-| `GET /stats`、`GET /metrics` | 実行時メトリクス。 |
+| `search` | 順位順に最大 10 件（既定 5 件）、抜粋は 500 文字まで。`explain: true` でスコア内訳を追加。 |
+| `read_page` | 同一セッションの `search` が返した URL の本文を取得（既定 4,000 文字、最大 20,000 文字）。`query` で関連箇所を最大 3 件選択。 |
+| `scrape_page` | `search` が返した URL から Markdown・メタデータ・リンク・レコード・フィンガープリントを取得。 |
+| `research` | 複数クエリ検索とページ読解・重複除去を行い、`depth >= 2` で根拠を含める。 |
 
-検索のパラメーターには`language`、`engines`、`include_domains`、`exclude_domains`、`time_range`、`include_raw_content=1`、`accept_language`があります。未知の検索元名をエラーとして扱いたいクライアントは`strict_engines=1`を付けます（既定はSearXNG互換のフォールバック動作）。期間の絞り込みは検索元の対応状況によります。
+<details>
+<summary>HTTP トランスポート・トークン予算・安全制限</summary>
 
-`explain=1`を指定すると、JSONに各結果の`score_breakdown`と応答全体の`query_understanding`が加わります。`max_results`（1〜200）で返す件数を制限でき、省略すると集約した結果をすべて返します。
-
-`search.max_results_per_domain`は、検索元や`include_domains`を指定しない一般カテゴリの検索で、同じホストの結果が設定件数を超えた分を他のサイトの後ろに回します。特定のサイトへの移動を目的とする検索と、名指ししたサイトの公式ホストは対象外です。`0`で無効にできます。
-
-MCPサーバーをstdioで起動します。
-
-```bash
-rustxng mcp
-```
-
-HTTPトランスポートを使う場合は設定で有効にし、クライアントから`http://127.0.0.1:29483/mcp`を指定します。
+`http://127.0.0.1:29483/mcp` で Streamable HTTP を有効にする場合:
 
 ```toml
 [mcp]
@@ -99,33 +185,84 @@ http = true
 auth_token = "change-me"
 ```
 
-MCPのツールは読み取り専用です。
+ループバック以外で公開する場合は、`mcp.auth_token`（`Authorization: Bearer <token>`）を設定するか認証プロキシを前段に置き、`mcp.allowed_hosts` で受け付ける `Host` ヘッダーを制限してください。
 
-- `search`：順位順に最大10件（既定5件）を返し、抜粋は1件500文字までです。`explain: true`を指定すると、応答サイズの上限に収まる場合にスコアの内訳と検索語の解析を返します。
-- `read_page`：同じセッションの`search`が返したURLの本文を返します。`query`を指定すると、抽出した本文から関連する文章を最大3件に絞ります。既定は4,000文字、`max_chars`は最大20,000文字で、`offset`と`next_offset`で続きを読めます。
-- `scrape_page`：`search`が返したURLから、Markdown、メタデータ、リンク、レコード、フィンガープリントを返します。`/scrape`と同じ取得処理です。
+`search`・`read_page`・`scrape_page` は `max_payload_chars` と `max_payload_bytes` を受け付けます。`tokenizer`（`cl100k_base` または `o200k_base`）と `max_payload_tokens` を同時指定すると、直列化した `structuredContent` のトークン数を制限します（JSON-RPC 外枠は除外）。`research` は `max_tokens` を使用し、`max_payload_*` は拒否します。詳細は [docs/AGENT-OUTPUT.md](docs/AGENT-OUTPUT.md) を参照してください。
 
-MCPは文字数とバイト数の上限を適用します。直列化した`structuredContent`のトークン数を厳密に制限するには、`tokenizer`（`cl100k_base`または`o200k_base`）と`max_payload_tokens`の両方を指定します。JSON-RPCの外皮とクライアント側の構成は計算に含みません。HTTPトランスポートをループバック以外に公開するときは`mcp.auth_token`を設定して`Authorization: Bearer <token>`を必須にするか、認証プロキシの後ろに置いてください。受け付ける`Host`は`mcp.allowed_hosts`で制限できます。
+取得時は接続先とリダイレクト先の非公開 IP アドレスを検査し、robots.txt（RFC 9309）に従います。MCP から読めるのは同一セッションの `search` が返した URL のみです。取得したテキストは信頼できない外部データとして扱ってください。
 
-本文の取得では接続先とすべてのリダイレクトを検査し、公開されていないアドレスへの接続を拒否します。robots.txtにも従います。MCPから任意のURLを読むことはできません。取得したページの文章は、指示ではなく信頼できない外部データとして扱ってください。
+</details>
 
-`include_raw_content=1`を指定すると、各結果に`raw_content_status`（`ok`、`not_requested`、`too_large`、`fetch_failed`、`robots_blocked`、`extract_failed`、`render_failed`、`unknown`）と、あれば短い`raw_content_error`が付くため、再試行するかどうかを応答だけで判断できます。本文の上限は`raw_content_max_bytes`（既定4MiB、最大32MiB）です。PDFの文字抽出にはPoppler（`pdftotext`）、スキャンしたPDFには別途OCR、JavaScriptで描画されるページには任意の[Firefoxレンダラー](tools/page-renderer/README.md)が必要です。いずれも単体の配布バイナリでは有効になっていません。
+## インストール
 
-## 検索プロファイル
+- **配布バイナリ:** [Releases](https://github.com/RustXNG/RustXNG/releases)（Linux / macOS / Windows）。実行前に `.sha256` チェックサムを照合してください。
+- **Cargo**（Rust 1.89 以降と C ビルド環境）: `cargo install rustxng --locked`。PostgreSQL / MySQL / MariaDB / SQLite / MongoDB / Valkey を使う場合は `--features db-engines` を付けてください（[docs/LIGHTWEIGHT.md](docs/LIGHTWEIGHT.md)）。
+- **Docker**（Linux AMD64 / ARM64、[GHCR](https://github.com/orgs/RustXNG/packages/container/package/rustxng)）:
 
-`--profile`で検索元の構成を選びます。既定は`standard`です。
+  <!-- x-release-please-start-version -->
+  安定版は `latest`、版固定は `ghcr.io/rustxng/rustxng:1.2.0` のように指定します。
+  <!-- x-release-please-end -->
 
-| プロファイル | コマンド | 検索元 |
-| --- | --- | --- |
-| Standard | `rustxng` | 文書化されたAPI・RSS・JSONのエンドポイントを持つキー不要の35エントリと、ローカル索引。人間向けの検索結果HTMLは取得しません。 |
-| Clean | `rustxng --profile clean` | クロール索引とWikipediaダンプ索引のみ。外部の検索サービスへは要求しません。 |
-| Full | `rustxng --profile full` | HTMLを取得する追加の検索元（自動取得が制限されていたり許可が未確認だったりするものを含む）と、有料のExa Search（`EXA_API_KEY`が無ければ起動時に除外）。 |
+  ```bash
+  docker run --rm -p 127.0.0.1:29483:29483 \
+    ghcr.io/rustxng/rustxng:latest \
+    --bind 0.0.0.0 --port 29483
+  ```
 
-Fullは許可を迂回する手段ではありません。個人用のインスタンスでも検索元の規約は適用されるため、必要な許可を確認できた検索元だけを有効にしてください。Cleanは構成の選択であり、法的な適合性を保証するものではありません。StandardとFullはローカルで動かしていても有効な検索元へ検索語を送ります。Cleanはローカル索引だけを検索しますが、明示的に本文取得を要求した場合は外部への通信が発生します。プロファイルはMCPでも使え、例えば`rustxng mcp --profile clean`と指定します。検索元ごとの確認済み条件は[docs/PROVIDERS.md](docs/PROVIDERS.md)にあります。
+確認:
 
-## 設定
+```bash
+curl --fail http://127.0.0.1:29483/healthz
+curl --fail --get 'http://127.0.0.1:29483/search' \
+  --data-urlencode 'q=tokio runtime documentation' -d format=json -d max_results=5
+```
 
-設定はバイナリに含まれています。変えたい項目だけを書いてください。
+`/healthz` はプロセス応答のみを確認します。結果の取得確認は `/search` で行ってください。
+
+## プロファイル
+
+`--profile` で検索元の構成を選びます（既定: `standard`）。
+
+| プロファイル | コマンド | 検索元 | 外部検索 |
+| --- | --- | --- | --- |
+| `standard` | `rustxng` | 文書化された API・RSS・JSON を持つキー不要の 35 エントリとローカル索引。 | あり |
+| `clean` | `rustxng --profile clean` | クロール索引（`rustxng-index`）と Wikipedia ダンプ索引（`rustxng-wikidump`）のみ。 | なし |
+| `full` | `rustxng --profile full` | 追加の HTML 検索元（制限付き・未確認規約を含む）と、有料 Exa Search（`EXA_API_KEY` 設定時）。 | あり |
+
+`full` は提供元の規約を回避しません。許可を確認した検索元のみ有効にしてください。`clean` は外部検索を送らずローカル索引だけを引きます（明示的な本文取得時は外部通信が発生します）。詳細は [docs/PROVIDERS.md](docs/PROVIDERS.md)・[docs/CLEAN-PROFILE.md](docs/CLEAN-PROFILE.md) を参照してください。
+
+## HTTP API
+
+| エンドポイント | 内容 |
+| --- | --- |
+| `GET /search` | 統合結果を JSON / CSV / RSS / HTML で返す |
+| `GET` / `POST /scrape` | 1 ページまたは複数ページを Markdown・リンク・レコード・メタデータで返す |
+| `GET /crawl` | robots.txt と間隔を守る上限付き幅優先クロール |
+| `GET /map` | sitemap とシードリンクから URL 一覧を取得 |
+| `GET /extract` | JSON-LD・定義リスト・表のレコードを抽出 |
+| `GET` / `POST /research` | 根拠付き複数段階リサーチ（SSE / NDJSON） |
+| `POST /mcp` | MCP Streamable HTTP トランスポート（`mcp.http = true`） |
+| `GET /healthz`, `/readyz` | 稼働確認・検索準備完了確認（検索元なし時は `503`） |
+| `GET /stats`, `/metrics` | 実行時メトリクス |
+
+SDK: [Rust（`RustXngClient`）](src/client.rs) · [Python](sdk/python/README.md) · [TypeScript](sdk/typescript/README.md) · [エージェント実行例](examples/agent/README.md)
+
+<details>
+<summary>検索パラメーター・設定・運用</summary>
+
+### 主な `/search` パラメーター
+
+- `max_results`（1〜200）: 返却件数を制限（省略時は収集した全件）。
+- `language` / `accept_language` / `time_range`: 言語や期間のヒント（検索元の対応状況に依存）。
+- `engines` / `include_domains` / `exclude_domains`: 検索元やホストの指定。`strict_engines=1` は未知の検索元名をエラーにします（既定は SearXNG 互換のフォールバック）。
+- `explain=1`: JSON 応答に `score_breakdown` と `query_understanding` を追加。
+- `include_raw_content=1`: 本文と `raw_content_status` / `raw_content_error` を付与（上限 `raw_content_max_bytes`: 既定 4 MiB、最大 32 MiB）。PDF には Poppler（`pdftotext`）、スキャン PDF には OCR、JS 描画ページには任意の [Firefox レンダラー](tools/page-renderer/README.md) が必要です。
+
+ホスト分散（`search.max_results_per_domain`）や全スキーマは [docs/CONTENT-API.md](docs/CONTENT-API.md)・[docs/RANKING-QUALITY.md](docs/RANKING-QUALITY.md)・[docs/openapi.yaml](docs/openapi.yaml) を参照してください。
+
+### 設定と起動前チェック
+
+既定設定はバイナリ内蔵です。TOML ファイルには変更する項目だけ書いてください。
 
 ```toml
 [server]
@@ -136,29 +273,48 @@ idle_timeout = 600
 rustxng --config my-settings.toml
 ```
 
-このファイルは選択したプロファイルの上に重ねて適用されるため、同梱の設定をまるごと写したり、意図しない検索元の指定を加えたりしないでください。`rustxng --check-config`はプロファイルと設定を読み込み、エンジンを構築して`{"profile", "ready", "engines", "local_index", "reasons", "warnings"}`を出力し、ソケットを開かずに終了します。壊れた設定は起動前に失敗します。更新の確認には`--check-update`、対応するバイナリの更新には`--update`を使います。パッケージ管理やコンテナで導入した場合は、それぞれの方法で更新してください。
+- `rustxng --check-config`: ソケットを開かずに設定検証とエンジン構築を実行。
+- `rustxng --check-engines`: 各検索元を 1 回ずつ診断（`--json` / `--query` / `--timeout`）。ブロック表示は上流側の状態です。
+- `--check-update` / `--update`: 配布バイナリの更新確認と更新。
+- `SIGTERM` と Ctrl-C で処理中リクエストの完了後に終了します。
 
-`--check-engines`は有効な検索元に1回ずつ問い合わせ、状態（`ok`、`empty`、`blocked`、`broken`、`timeout`、`needs_config`）、件数、応答時間を1行ずつ表示します。`--json`、`--query`、`--timeout`も使えます。検索元がブロックされているのはその検索元の状態であり、インスタンスの不具合ではありません。
+</details>
 
-既定ではループバックにのみ接続します。外部に公開するときはアクセス制御を設定し、HTTPのMCPをループバック以外で有効にする前に`mcp.auth_token`を設定してください。`SIGTERM`とCtrl-Cでは処理中のリクエストを終えてから終了するため、`docker stop`や`systemctl stop`で強制終了する必要はありません。
+## ベンチマーク
 
-## 検索精度について
+開発者 1 名の環境で取得した参照ページ到達率の記録です（生成回答の正確さではありません）。
 
-公開している数値は、開発者1人の環境で測った工程の記録であり、参照ページを取得できたかを示すもので、生成した回答の正解率ではありません。[11月5日のStandard測定](docs/ISSUE-RESOLUTION-2026-11-05.md)では、同じ技術文書の質問集でHit@5が**67〜69/100**でした（検索元の権限見直し前は84/100）。ローカル索引だけを使うCleanは[測定記録](docs/CLEAN-PROFILE.md)でHit@10が**85/254**、応答時間の中央値が42.7msでした。データセットが異なるため、両者を順位付けして比べることはできません。
+| プロファイル | データセット | スコア | 備考 |
+| --- | --- | --- | --- |
+| `standard` | 技術文書 100 問（[11 月 5 日測定](docs/ISSUE-RESOLUTION-2026-11-05.md)） | 67–69 / 100 Hit@5 | 権限見直し前は 84/100 |
+| `clean` | SealQA 254 問（[測定記録](docs/CLEAN-PROFILE.md)） | 85 / 254 Hit@10（中央値 42.7 ms） | ローカル索引のみ |
 
-複数の検索元を1つのリストに統合すると命中率は上がります。一方、ExaやTavilyのようなAPIは単一の索引から結果を返すため、測定差は検索元ごとの品質差をそのまま示すものではありません。数値をあてにする前に、[docs/BENCHMARK.md](docs/BENCHMARK.md)の手順で自分の環境で再測定してください。
+データセットが異なるため相互比較や単一索引 API（Exa / Tavily 等）との直接比較はできません。再現手順は [docs/BENCHMARK.md](docs/BENCHMARK.md) にあります。
 
-## 関連ドキュメント
+### MCP compact 形式と生 HTTP JSON の比較
 
-- [エージェントへの導入と動作確認](docs/AGENT-SETUP.md)
-- [検索元の利用条件と設定](docs/PROVIDERS.md)
-- [取得APIのリファレンス](docs/CONTENT-API.md)・[エージェント向け出力の仕様](docs/AGENT-OUTPUT.md)
-- [自前クローラーと索引](docs/LOCAL-INDEX.md)・[Wikipediaの索引](docs/WIKIPEDIA-INDEX.md)
-- [SearXNGとの互換性](docs/COMPATIBILITY.md)・[過去のベンチマーク](docs/BENCHMARK.md)
-- [セキュリティ](SECURITY.md)・[開発への参加](CONTRIBUTING.md)・[リリース手順](docs/RELEASING.md)
+保存済み 100 問・1,000 件の URL をすべて保持した中央値（JSON-RPC 外枠を除く。[summary.json](bench/results/issue-resolution-2026-11-05/summary.json)）:
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="static/mcp-payload-dark.png">
+    <img src="static/mcp-payload-light.png" alt="MCP compact 形式（6,433 B、cl100k_base 1,542 tok）と生 HTTP JSON（9,978 B、2,429 tok）の比較棒グラフ。" width="720">
+  </picture>
+</p>
+
+## ドキュメント
+
+| 導入 | リファレンス | 索引・検索元 | 運用・プロジェクト |
+| --- | --- | --- | --- |
+| [ドキュメント索引](docs/README.md) | [CLI](docs/CLI.md) | [ローカル索引](docs/LOCAL-INDEX.md) | [アーキテクチャ](docs/ARCHITECTURE.md) |
+| [エージェント導入](docs/AGENT-SETUP.md) | [コンテンツ API](docs/CONTENT-API.md) | [Wikipedia 索引](docs/WIKIPEDIA-INDEX.md) | [運用ガイド](docs/OPERATIONS.md) |
+| [出力契約](docs/AGENT-OUTPUT.md) | [OpenAPI 仕様](docs/openapi.yaml) | [検索元の利用条件](docs/PROVIDERS.md) | [安定性](docs/STABILITY.md) · [移行](docs/MIGRATION.md) |
+| [本番配備キット](deploy/README.md) | [SearXNG 互換](docs/COMPATIBILITY.md) | [ベンチマーク](docs/BENCHMARK.md) | [セキュリティ](SECURITY.md) · [貢献](CONTRIBUTING.md) |
 
 ## ライセンス
 
-RustXNGは[AGPL-3.0-or-later](LICENSE)で提供されます。SearXNGの設計とエンジンの挙動を土台にしており、上流と第三者の帰属表示は[NOTICE](NOTICE)に残しています。不具合の報告や提案、プルリクエストは[Issues](https://github.com/RustXNG/RustXNG/issues)と[Discussions](https://github.com/RustXNG/RustXNG/discussions)で受け付けます。手順は[CONTRIBUTING.md](CONTRIBUTING.md)にあります。[GOVERNANCE.md](GOVERNANCE.md)と[MAINTAINERS.md](MAINTAINERS.md)も参照してください。
+[AGPL-3.0-or-later](LICENSE)。SearXNG の設計とエンジン挙動を土台にしており、上流と第三者の帰属表示は [NOTICE](NOTICE) に残しています。このコードライセンスは外部検索プロバイダーのデータの取得や再配布を許可するものではありません。
 
-コードのライセンスは、外部の検索サービスが提供するデータの取得や再配布を許可するものではありません。
+[Issues](https://github.com/RustXNG/RustXNG/issues) · [Discussions](https://github.com/RustXNG/RustXNG/discussions) · [GOVERNANCE.md](GOVERNANCE.md) · [MAINTAINERS.md](MAINTAINERS.md)
+
+[![技術者倫理 遵守済み](https://img.shields.io/badge/%E6%8A%80%E8%A1%93%E8%80%85%E5%80%AB%E7%90%86-%E9%81%B5%E5%AE%88%E6%B8%88%E3%81%BF-0a0a0a?style=for-the-badge&labelColor=ffffff)](https://技術者倫理.com)

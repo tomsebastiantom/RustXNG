@@ -9,6 +9,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import {
   MAX_SSE_LINE_CHARS,
@@ -173,7 +174,7 @@ const SSE_FRAMES = [
   'data:  "content": "An async runtime", "query": "rust async runtime"}\n\n',
   "data: plain-text-not-json\n\n",
   'event: report\ndata: {"report": "Summary [1]"}\n\n',
-  `event: done\ndata: ${JSON.stringify(RESEARCH_RESPONSE)}\n\n`,
+  `event: done\ndata: ${JSON.stringify({ type: "done", report: RESEARCH_RESPONSE })}\n\n`,
 ];
 
 // Written with pauses to exercise the parser across chunk boundaries.
@@ -340,6 +341,11 @@ async function handle(req: IncomingMessage, res: import("node:http").ServerRespo
         error: "research did not finish within 120s; reduce max_queries or max_sources",
         error_kind: "timeout",
       });
+      return;
+    }
+    if (question === "html-stream" || question === "invalid-json") {
+      res.writeHead(200, { "content-type": question === "html-stream" ? "text/html" : "application/json" });
+      res.end("<html>invalid</html>");
       return;
     }
     if (query.get("q") === "jsonmode") {
@@ -796,6 +802,163 @@ test("researchStream parses SSE frames", async () => {
   assert.equal(lastRequest().headers.accept, "text/event-stream");
 });
 
+test("researchStream replaces mixed-case client headers", async () => {
+  const client = new RustXNGClient({
+    baseUrl,
+    headers: { AcCePt: "application/json", "Content-Type": "text/plain" },
+  });
+  for await (const _event of client.researchStream("rust", { depth: 2 })) {
+    break;
+  }
+  assert.equal(lastRequest().headers.accept, "text/event-stream");
+  assert.equal(lastRequest().headers["content-type"], "application/json");
+});
+
+async function openLiveStream(t: import("node:test").TestContext) {
+  let disconnected!: () => void;
+  const closed = new Promise<void>((resolve) => { disconnected = resolve; });
+  const live = createServer((_req, res) => {
+    res.once("close", disconnected);
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('event: query\ndata: {"query":"first"}\n\n');
+  });
+  t.after(() => {
+    live.closeAllConnections();
+    return new Promise<void>((resolve) => live.close(() => resolve()));
+  });
+  const listening = once(live, "listening");
+  live.listen(0, "127.0.0.1");
+  await listening;
+  const address = live.address();
+  assert.ok(address && typeof address === "object");
+  return {
+    client: new RustXNGClient({ baseUrl: `http://127.0.0.1:${address.port}` }),
+    closed,
+  };
+}
+
+test("researchStream caller abort disconnects after headers", { timeout: 2000 }, async (t) => {
+  const { client, closed } = await openLiveStream(t);
+  const controller = new AbortController();
+  const stream = client.researchStream("rust", {}, { signal: controller.signal });
+  assert.deepEqual(await stream.next(), { done: false, value: { event: "query", data: { query: "first" } } });
+  const next = stream.next();
+  controller.abort();
+  await assert.rejects(next, { name: "AbortError" });
+  await closed;
+});
+
+test("researchStream early break cancels the active reader", { timeout: 2000 }, async (t) => {
+  const { client, closed } = await openLiveStream(t);
+  for await (const event of client.researchStream("rust")) {
+    assert.equal(event.event, "query");
+    break;
+  }
+  await closed;
+});
+
+test("search serializes engine and plugin preferences", async (t) => {
+  const calls: URL[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    calls.push(new URL(url));
+    return Response.json({ results: [] });
+  });
+  const client = makeClient();
+  await client.search("rust", {
+    enabled_engines: ["mwmbl", "wikipedia"], disabled_engines: "other",
+    enabled_plugins: ["one", "two"], disabled_plugins: "three",
+  });
+  await client.search("rust", {
+    enabledEngines: ["mwmbl", "wikipedia"], disabledEngines: "other",
+    enabledPlugins: ["one", "two"], disabledPlugins: "three",
+  });
+  for (const url of calls) {
+    assert.deepEqual(Object.fromEntries(url.searchParams), {
+      q: "rust", format: "json", enabled_engines: "mwmbl,wikipedia", disabled_engines: "other",
+      enabled_plugins: "one,two", disabled_plugins: "three",
+    });
+  }
+});
+
+test("additional options use server parameter names and budget fields have typed aliases", async (t) => {
+  const calls: { url: URL; init?: RequestInit }[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    calls.push({ url: new URL(url), init });
+    return Response.json({
+      results: [{ truncated_by_budget: true }],
+      truncated_by_budget: true,
+      status: "partial",
+      stop_reason: "token_budget",
+      budget_usage: { tokens_used: 256 },
+    });
+  });
+  const client = makeClient();
+  const search = await client.search("rust", {
+    maxResults: 12, includeDomains: ["example.org", "example.com"],
+    excludeDomains: "ads.example.org", strictEngines: true, full: true,
+    strategy: "staged", timeoutLimit: 2.5, locale: "en-US", acceptLanguage: "en",
+  });
+  assert.deepEqual(Object.fromEntries(calls[0].url.searchParams), {
+    q: "rust", format: "json", max_results: "12", include_domains: "example.org,example.com",
+    exclude_domains: "ads.example.org", strict_engines: "1", full: "1",
+    strategy: "staged", timeout_limit: "2.5", locale: "en-US", accept_language: "en",
+  });
+  assert.equal(search.truncatedByBudget, true);
+
+  await client.scrape("https://example.org", { chunkTokens: 128, chunkOverlap: 0 });
+  assert.equal(calls[1].url.searchParams.get("chunk_tokens"), "128");
+  assert.equal(calls[1].url.searchParams.get("chunk_overlap"), "0");
+
+  const batch = await client.scrapeBatch(["https://example.org"], { chunkTokens: 128, chunkOverlap: 0 });
+  assert.equal(batch.results[0].truncatedByBudget, true);
+  assert.deepEqual(JSON.parse(String(calls[2].init?.body)), {
+    urls: ["https://example.org"], chunk_tokens: 128, chunk_overlap: 0,
+  });
+
+  await client.crawl("https://example.org", { includeChunks: true, tokenizer: "o200k_base", maxTokens: 512 });
+  assert.deepEqual(Object.fromEntries(calls[3].url.searchParams), {
+    url: "https://example.org", include_chunks: "1", tokenizer: "o200k_base", max_tokens: "512",
+  });
+
+  const report = await client.research("rust", { includeEvidence: false });
+  assert.equal(calls[4].url.searchParams.get("include_evidence"), "0");
+  assert.equal(report.status, "partial");
+  assert.equal(report.stopReason, "token_budget");
+  assert.equal(report.budgetUsage?.tokens_used, 256);
+
+  await client.research("rust", { depth: 2, includeEvidence: true });
+  assert.deepEqual(JSON.parse(String(calls[5].init?.body)), {
+    question: "rust", depth: 2, include_evidence: true,
+  });
+});
+
+test("researchStream rejects unexpected media types", async () => {
+  await assert.rejects(makeClient().researchStream("html-stream").next(), {
+    name: "RustXNGError",
+    message: /text\/html/,
+  });
+});
+
+test("researchStream preserves the cause of invalid JSON", async () => {
+  await assert.rejects(makeClient().researchStream("invalid-json").next(), (error) => {
+    assert.ok(error instanceof RustXNGError);
+    assert.ok(error.cause instanceof SyntaxError);
+    return true;
+  });
+});
+
+test("researchStream preserves the cause of a failed reader", async (t) => {
+  const cause = new Error("connection dropped");
+  t.mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
+    start(controller) { controller.error(cause); },
+  }), { headers: { "Content-Type": "text/event-stream" } }));
+  await assert.rejects(makeClient().researchStream("rust").next(), (error) => {
+    assert.ok(error instanceof RustXNGError);
+    assert.equal(error.cause, cause);
+    return true;
+  });
+});
+
 test("researchStream reassembles frames across chunk boundaries", async () => {
   const client = makeClient();
   const events = [];
@@ -1025,4 +1188,36 @@ test("researchStream rejects an oversized SSE event", async () => {
       return true;
     },
   );
+});
+
+test("caller abort interrupts a delayed response body", { timeout: 5000 }, async (t) => {
+  // Headers and half a body arrive at once; the rest only after the abort.
+  const delayed = createServer((req, res) => {
+    const status = req.url?.startsWith("/search?q=failing") ? 500 : 200;
+    res.writeHead(status, { "content-type": "application/json" });
+    res.write('{"query":"rust",');
+    const rest = setTimeout(() => res.end('"results":[]}'), 300);
+    res.on("close", () => clearTimeout(rest));
+  });
+  await new Promise<void>((resolve) => delayed.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    delayed.closeAllConnections();
+    delayed.close();
+  });
+  const address = delayed.address();
+  assert.ok(address !== null && typeof address === "object");
+  const client = new RustXNGClient({ baseUrl: `http://127.0.0.1:${address.port}` });
+
+  const calls: Array<[string, (signal: AbortSignal) => Promise<unknown>]> = [
+    ["json", (signal) => client.search("rust", {}, { signal })],
+    ["error body", (signal) => client.search("failing", {}, { signal })],
+    ["text", (signal) => client.healthz({ signal })],
+    ["readyz", (signal) => client.readyz({ signal })],
+  ];
+  for (const [name, call] of calls) {
+    const controller = new AbortController();
+    const pending = call(controller.signal);
+    setTimeout(() => controller.abort(), 100);
+    await assert.rejects(pending, { name: "AbortError" }, name);
+  }
 });

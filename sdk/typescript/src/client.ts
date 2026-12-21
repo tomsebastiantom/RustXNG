@@ -66,8 +66,8 @@ function isRedirectStatus(status: number): boolean {
 }
 
 export class RustXNGError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "RustXNGError";
   }
 }
@@ -109,8 +109,20 @@ function joinList(value: string | string[] | undefined): string | undefined {
 /** Fields that exist only on `POST /research` (v0.50+). */
 const RESEARCH_POST_KEYS = ["depth", "timeout_secs", "max_requests", "queries"] as const;
 
-function researchPayload(options: ResearchOptions): Record<string, string | number | string[]> {
-  const payload: Record<string, string | number | string[]> = {};
+interface ResearchPayload {
+  max_queries?: number;
+  max_sources?: number;
+  depth?: number;
+  timeout_secs?: number;
+  max_requests?: number;
+  max_tokens?: number;
+  tokenizer?: string;
+  queries?: string[];
+  include_evidence?: boolean;
+}
+
+function researchPayload(options: ResearchOptions): ResearchPayload {
+  const payload: ResearchPayload = {};
   if (options.max_queries !== undefined) payload.max_queries = options.max_queries;
   if (options.max_sources !== undefined) payload.max_sources = options.max_sources;
   if (options.depth !== undefined) payload.depth = options.depth;
@@ -119,12 +131,51 @@ function researchPayload(options: ResearchOptions): Record<string, string | numb
   if (options.max_tokens !== undefined) payload.max_tokens = options.max_tokens;
   if (options.tokenizer !== undefined) payload.tokenizer = options.tokenizer;
   if (options.queries !== undefined) payload.queries = options.queries;
+  if (options.includeEvidence !== undefined) payload.include_evidence = options.includeEvidence;
   return payload;
 }
 
-function researchUsesPost(payload: Record<string, string | number | string[]>): boolean {
+function researchUsesPost(payload: ResearchPayload): boolean {
   return RESEARCH_POST_KEYS.some((key) => key in payload);
 }
+
+function researchParams(q: string, payload: ResearchPayload) {
+  const { queries: _queries, include_evidence, ...options } = payload;
+  return { ...options, q, include_evidence: queryFlag(include_evidence) };
+}
+
+function queryFlag(value: boolean | undefined): string | undefined {
+  return value === undefined ? undefined : value ? "1" : "0";
+}
+
+function mediaType(response: Response): string {
+  return (response.headers.get("content-type") ?? "").split(";", 1)[0].trim().toLowerCase();
+}
+
+function withTruncationAlias<T extends { truncated_by_budget?: boolean }>(report: T): T {
+  if (report.truncated_by_budget !== undefined) {
+    Object.assign(report, { truncatedByBudget: report.truncated_by_budget });
+  }
+  return report;
+}
+
+function withResearchAliases(report: ResearchReport): ResearchReport {
+  if (report.stop_reason !== undefined) report.stopReason = report.stop_reason;
+  if (report.budget_usage !== undefined) report.budgetUsage = report.budget_usage;
+  return report;
+}
+
+function doneData(data: unknown): unknown {
+  if (data === null || typeof data !== "object") return data;
+  if ("type" in data && data.type === "done" && "report" in data) {
+    data = data.report;
+  }
+  return data !== null && typeof data === "object"
+    ? withResearchAliases(data as ResearchReport)
+    : data;
+}
+
+const RESEARCH_EVENTS = new Set(["stage", "query", "source", "evidence", "warning", "done"]);
 
 /**
  * Parse an SSE body into `ResearchEvent` frames.
@@ -134,8 +185,7 @@ function researchUsesPost(payload: Record<string, string | number | string[]>): 
  * chunks or across multiple `data:` lines are reassembled before parsing.
  * `event:`/`data:` state resets on every blank line, but a frame is only
  * dispatched when it collected at least one `data:` line (a lone `event:`
- * line carries no payload). `data` holds the decoded JSON value when the
- * payload parses, otherwise the raw string. Line and frame sizes are
+ * line carries no payload). Line and frame sizes are
  * bounded so a broken stream cannot grow client memory without limit.
  */
 async function* parseSse(
@@ -162,10 +212,12 @@ async function* parseSse(
     let data: unknown = payload;
     try {
       data = JSON.parse(payload);
-    } catch {
-      // Non-JSON payloads stay raw strings.
+    } catch (cause) {
+      if (RESEARCH_EVENTS.has(name)) {
+        throw new RustXNGError(`invalid JSON in research ${name} event`, { cause });
+      }
     }
-    return { event: name, data };
+    return { event: name, data: name === "done" ? doneData(data) : data };
   };
 
   const processLine = (line: string): ResearchEvent | undefined => {
@@ -211,6 +263,7 @@ async function* parseSse(
     return line;
   };
 
+  let reachedEof = false;
   try {
     let chunk = await reader.read();
     while (!chunk.done) {
@@ -224,6 +277,7 @@ async function* parseSse(
       }
       chunk = await reader.read();
     }
+    reachedEof = true;
     buffer += decoder.decode();
     if (buffer.length > 0) {
       // The stream may end mid-line: a trailing `\r` still terminates it.
@@ -233,8 +287,16 @@ async function* parseSse(
     const final = dispatch();
     if (final !== undefined) yield final;
   } finally {
+    if (!reachedEof) await reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
+}
+
+interface RequestInitOptions extends RequestOptions {
+  method?: string;
+  params?: Record<string, string | number | undefined>;
+  jsonBody?: unknown;
+  headers?: Record<string, string>;
 }
 
 export class RustXNGClient {
@@ -271,40 +333,50 @@ export class RustXNGClient {
   }
 
   /**
-   * Perform one request and resolve on response headers. `timeoutMs` bounds
-   * the wait for headers; an SSE response body may outlive it on purpose.
-   * A caller `signal` abort propagates unchanged; an internal timeout
-   * becomes `RustXNGTimeoutError`.
+   * Perform one request and consume its response. The caller `signal` stays
+   * attached until `consume` settles, so an abort also interrupts the body.
+   */
+  private async request<T>(
+    path: string,
+    init: RequestInitOptions,
+    consume: (response: Response) => Promise<T>,
+  ): Promise<T> {
+    const { response, release } = await this.openResponse(path, init);
+    try {
+      const value = await consume(response);
+      // A fully buffered body can still be read after the abort.
+      init.signal?.throwIfAborted();
+      return value;
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * Resolve on response headers; `release` detaches the caller `signal`.
+   * `timeoutMs` bounds the wait for headers only, so a body may outlive it.
+   * A caller abort propagates unchanged; an internal timeout becomes
+   * `RustXNGTimeoutError`.
    *
    * Redirects are handled manually: by default a 3xx answer is surfaced as
    * `RustXNGHttpError`. With `followRedirects` enabled, hops are followed up
    * to a bound, and credential-bearing headers are dropped on cross-origin
    * hops so they never leave the configured origin.
    */
-  private async request(
+  private async openResponse(
     path: string,
-    init: {
-      method?: string;
-      params?: Record<string, string | number | undefined>;
-      jsonBody?: unknown;
-      headers?: Record<string, string>;
-      signal?: AbortSignal;
-      timeoutMs?: number;
-    } = {},
-  ): Promise<Response> {
+    init: RequestInitOptions,
+  ): Promise<{ response: Response; release: () => void }> {
     const method = init.method ?? "GET";
     const timeoutMs = init.timeoutMs ?? this.timeoutMs;
-    // Per-request headers win over client headers, which win over defaults.
-    let headers: Record<string, string> = {
-      accept: "application/json",
-      ...this.defaultHeaders,
-      ...init.headers,
-    };
+    const headers = new Headers({ accept: "application/json" });
+    for (const [name, value] of Object.entries(this.defaultHeaders)) headers.set(name, value);
     let body: string | undefined;
     if (init.jsonBody !== undefined) {
       body = JSON.stringify(init.jsonBody);
-      headers["content-type"] = "application/json";
+      headers.set("content-type", "application/json");
     }
+    for (const [name, value] of Object.entries(init.headers ?? {})) headers.set(name, value);
 
     const controller = new AbortController();
     const timer = setTimeout(() => {
@@ -317,14 +389,15 @@ export class RustXNGClient {
       else callerSignal.addEventListener("abort", forwardAbort, { once: true });
     }
 
+    const release = () => callerSignal?.removeEventListener("abort", forwardAbort);
+
     try {
       let url = this.buildUrl(path, init.params);
       let requestMethod = method;
-      let requestHeaders = headers;
       let requestBody = body;
       let response = await fetch(url, {
         method: requestMethod,
-        headers: requestHeaders,
+        headers,
         body: requestBody,
         redirect: "manual",
         signal: controller.signal,
@@ -337,9 +410,9 @@ export class RustXNGClient {
         }
         const target = new URL(location, url).toString();
         if (!sameOrigin(url, target)) {
-          requestHeaders = Object.fromEntries(
-            Object.entries(requestHeaders).filter(([name]) => !isSensitiveHeader(name)),
-          );
+          for (const name of [...headers.keys()]) {
+            if (isSensitiveHeader(name)) headers.delete(name);
+          }
         }
         // 307/308 preserve the method and body; the others become GET.
         if (response.status !== 307 && response.status !== 308) {
@@ -349,14 +422,15 @@ export class RustXNGClient {
         url = target;
         response = await fetch(url, {
           method: requestMethod,
-          headers: requestHeaders,
+          headers,
           body: requestBody,
           redirect: "manual",
           signal: controller.signal,
         });
       }
-      return response;
+      return { response, release };
     } catch (error) {
+      release();
       if (callerSignal?.aborted) throw error;
       if (error instanceof RustXNGError) throw error;
       const reason = controller.signal.reason;
@@ -365,10 +439,9 @@ export class RustXNGClient {
         (reason instanceof DOMException && reason.name === "TimeoutError");
       if (timedOut) throw new RustXNGTimeoutError(timeoutMs);
       const detail = error instanceof Error ? error.message : String(error);
-      throw new RustXNGError(`request failed: ${detail}`);
+      throw new RustXNGError(`request failed: ${detail}`, { cause: error });
     } finally {
       clearTimeout(timer);
-      callerSignal?.removeEventListener("abort", forwardAbort);
     }
   }
 
@@ -397,19 +470,37 @@ export class RustXNGClient {
     );
   }
 
-  private async parseJson<T>(response: Response): Promise<T> {
+  private async parseJson<T>(response: Response, signal?: AbortSignal): Promise<T> {
     if (!response.ok) await this.httpError(response);
-    const body = await response.text();
-    return (body.length > 0 ? JSON.parse(body) : null) as T;
+    return this.decodeJson<T>(response, signal);
+  }
+
+  private requestJson<T>(path: string, init: RequestInitOptions): Promise<T> {
+    return this.request(path, init, (response) => this.parseJson<T>(response, init.signal));
+  }
+
+  private async decodeJson<T>(response: Response, signal?: AbortSignal): Promise<T> {
+    const type = mediaType(response);
+    if (type !== "application/json") {
+      await response.body?.cancel().catch(() => undefined);
+      throw new RustXNGError(`unexpected response media type: ${type || "(missing)"}`);
+    }
+    try {
+      return (await response.json()) as T;
+    } catch (cause) {
+      if (signal?.aborted) throw cause;
+      throw new RustXNGError("failed to decode JSON response", { cause });
+    }
   }
 
   // -- Endpoints ----------------------------------------------------------
 
   /** Liveness probe; the body is always the plain text "OK". */
   async healthz(options: RequestOptions = {}): Promise<string> {
-    const response = await this.request("/healthz", options);
-    if (!response.ok) await this.httpError(response);
-    return (await response.text()).trim();
+    return this.request("/healthz", options, async (response) => {
+      if (!response.ok) await this.httpError(response);
+      return (await response.text()).trim();
+    });
   }
 
   /**
@@ -418,12 +509,13 @@ export class RustXNGClient {
    * raise.
    */
   async readyz(options: RequestOptions = {}): Promise<Readiness> {
-    const response = await this.request("/readyz", options);
-    if (response.status !== 200 && response.status !== 503) {
-      // httpError always throws; the parse below only runs for valid answers.
-      await this.httpError(response);
-    }
-    return (await response.json()) as Readiness;
+    return this.request("/readyz", options, async (response) => {
+      if (response.status !== 200 && response.status !== 503) {
+        // httpError always throws; the parse below only runs for valid answers.
+        await this.httpError(response);
+      }
+      return this.decodeJson<Readiness>(response, options.signal);
+    });
   }
 
   /** Search the web (SearXNG-compatible JSON). Lists are joined with commas. */
@@ -438,6 +530,10 @@ export class RustXNGClient {
       pageno: options.pageno,
       categories: joinList(options.categories),
       engines: joinList(options.engines),
+      enabled_engines: joinList(options.enabled_engines ?? options.enabledEngines),
+      disabled_engines: joinList(options.disabled_engines ?? options.disabledEngines),
+      enabled_plugins: joinList(options.enabled_plugins ?? options.enabledPlugins),
+      disabled_plugins: joinList(options.disabled_plugins ?? options.disabledPlugins),
       language: options.language,
       time_range: options.time_range,
       safesearch: options.safesearch,
@@ -447,9 +543,19 @@ export class RustXNGClient {
       include_evidence: options.include_evidence ? "1" : undefined,
       tokenizer: options.tokenizer,
       max_tokens: options.max_tokens,
+      max_results: options.maxResults,
+      include_domains: joinList(options.includeDomains),
+      exclude_domains: joinList(options.excludeDomains),
+      strict_engines: queryFlag(options.strictEngines),
+      full: queryFlag(options.full),
+      strategy: options.strategy,
+      timeout_limit: options.timeoutLimit,
+      locale: options.locale,
+      accept_language: options.acceptLanguage,
     };
-    const response = await this.request("/search", { ...request, params });
-    return this.parseJson<SearchResponse>(response);
+    return withTruncationAlias(
+      await this.requestJson<SearchResponse>("/search", { ...request, params }),
+    );
   }
 
   /** Fetch one page and return it in the requested formats. */
@@ -468,9 +574,12 @@ export class RustXNGClient {
       if_none_match: options.if_none_match,
       tokenizer: options.tokenizer,
       max_tokens: options.max_tokens,
+      chunk_tokens: options.chunkTokens,
+      chunk_overlap: options.chunkOverlap,
     };
-    const response = await this.request("/scrape", { ...request, params });
-    return this.parseJson<ScrapeResult>(response);
+    return withTruncationAlias(
+      await this.requestJson<ScrapeResult>("/scrape", { ...request, params }),
+    );
   }
 
   /**
@@ -493,8 +602,15 @@ export class RustXNGClient {
     if (options.if_none_match !== undefined) body.if_none_match = options.if_none_match;
     if (options.tokenizer !== undefined) body.tokenizer = options.tokenizer;
     if (options.max_tokens !== undefined) body.max_tokens = options.max_tokens;
-    const response = await this.request("/scrape", { ...request, method: "POST", jsonBody: body });
-    return this.parseJson<ScrapeBatchReport>(response);
+    if (options.chunkTokens !== undefined) body.chunk_tokens = options.chunkTokens;
+    if (options.chunkOverlap !== undefined) body.chunk_overlap = options.chunkOverlap;
+    const report = await this.requestJson<ScrapeBatchReport>("/scrape", {
+      ...request,
+      method: "POST",
+      jsonBody: body,
+    });
+    report.results.forEach(withTruncationAlias);
+    return withTruncationAlias(report);
   }
 
   /** Crawl one site breadth-first within the same origin. */
@@ -514,9 +630,13 @@ export class RustXNGClient {
       include_paths: joinList(options.include_paths),
       exclude_paths: joinList(options.exclude_paths),
       accept_language: options.accept_language,
+      include_chunks: queryFlag(options.includeChunks),
+      tokenizer: options.tokenizer,
+      max_tokens: options.maxTokens,
     };
-    const response = await this.request("/crawl", { ...request, params });
-    return this.parseJson<CrawlReport>(response);
+    return withTruncationAlias(
+      await this.requestJson<CrawlReport>("/crawl", { ...request, params }),
+    );
   }
 
   /**
@@ -534,8 +654,7 @@ export class RustXNGClient {
       limit: options.limit,
       include_seed_links: options.include_seed_links === false ? "0" : undefined,
     };
-    const response = await this.request("/map", { ...request, params });
-    return this.parseJson<MapReport>(response);
+    return this.requestJson<MapReport>("/map", { ...request, params });
   }
 
   /** Extract structured records (JSON-LD, tables, definition lists). */
@@ -549,8 +668,7 @@ export class RustXNGClient {
       limit: options.limit,
       accept_language: options.accept_language,
     };
-    const response = await this.request("/extract", { ...request, params });
-    return this.parseJson<ExtractReport>(response);
+    return this.requestJson<ExtractReport>("/extract", { ...request, params });
   }
 
   /**
@@ -564,28 +682,17 @@ export class RustXNGClient {
     request: RequestOptions = {},
   ): Promise<ResearchReport> {
     const payload = researchPayload(options);
-    let response: Response;
-    if (researchUsesPost(payload)) {
-      response = await this.request("/research", {
-        ...request,
-        method: "POST",
-        jsonBody: { question: q, ...payload },
-      });
-    } else {
-      // `queries` implies POST above, so the GET query string is safe here.
-      response = await this.request("/research", {
-        ...request,
-        params: { q, ...payload } as Record<string, string | number | undefined>,
-      });
-    }
-    return this.parseJson<ResearchReport>(response);
+    // `queries` implies POST, so the GET query string is safe otherwise.
+    const init: RequestInitOptions = researchUsesPost(payload)
+      ? { ...request, method: "POST", jsonBody: { question: q, ...payload } }
+      : { ...request, params: researchParams(q, payload) };
+    return withResearchAliases(await this.requestJson<ResearchReport>("/research", init));
   }
 
   /**
    * Like `research` but consumes the run as an SSE stream, yielding one
-   * `ResearchEvent` per frame. A server without SSE support (current
-   * releases) answers with plain JSON; that answer is surfaced as a single
-   * `done` event.
+   * `ResearchEvent` per frame. The `done` event carries the report for both
+   * SSE and plain JSON responses.
    */
   async *researchStream(
     q: string,
@@ -594,26 +701,27 @@ export class RustXNGClient {
   ): AsyncGenerator<ResearchEvent, void, unknown> {
     const payload = researchPayload(options);
     const init = { ...request, headers: { accept: "text/event-stream" } };
-    let response: Response;
-    if (researchUsesPost(payload)) {
-      response = await this.request("/research", {
-        ...init,
-        method: "POST",
-        jsonBody: { question: q, ...payload },
-      });
-    } else {
-      response = await this.request("/research", {
-        ...init,
-        params: { q, ...payload } as Record<string, string | number | undefined>,
-      });
+    const { response, release } = await this.openResponse("/research", researchUsesPost(payload)
+      ? { ...init, method: "POST", jsonBody: { question: q, ...payload } }
+      : { ...init, params: researchParams(q, payload) });
+    try {
+      if (!response.ok) await this.httpError(response);
+      const type = mediaType(response);
+      if (type === "application/json") {
+        yield { event: "done", data: doneData(await this.decodeJson(response, request.signal)) };
+        return;
+      }
+      if (type !== "text/event-stream") {
+        await response.body?.cancel().catch(() => undefined);
+        throw new RustXNGError(`unexpected response media type: ${type || "(missing)"}`);
+      }
+      if (response.body === null) throw new RustXNGError("research stream has no body");
+      yield* parseSse(response.body);
+    } catch (cause) {
+      if (request.signal?.aborted || cause instanceof RustXNGError) throw cause;
+      throw new RustXNGError("research stream read failed", { cause });
+    } finally {
+      release();
     }
-    if (!response.ok) await this.httpError(response);
-    const contentType = response.headers.get("content-type") ?? "";
-    if (contentType.includes("application/json")) {
-      yield { event: "done", data: await response.json() };
-      return;
-    }
-    if (response.body === null) throw new RustXNGError("research stream has no body");
-    yield* parseSse(response.body);
   }
 }

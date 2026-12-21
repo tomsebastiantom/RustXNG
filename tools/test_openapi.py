@@ -10,6 +10,35 @@ ROOT = Path(__file__).resolve().parent.parent
 SPEC = yaml.safe_load((ROOT / "docs" / "openapi.yaml").read_text(encoding="utf-8"))
 HANDLERS = (ROOT / "src" / "web" / "handlers.rs").read_text(encoding="utf-8")
 ROUTER = (ROOT / "src" / "web" / "mod.rs").read_text(encoding="utf-8")
+MCP_HTTP = (ROOT / "src" / "web" / "mcp_http.rs").read_text(encoding="utf-8")
+
+# Routes that answer machines (JSON/SSE/OpenMetrics) rather than browsers.
+# `/mcp` is nested in mcp_http.rs, every other one is a `.route()` in mod.rs.
+MACHINE_FACING_PATHS = (
+    "/search",
+    "/autocompleter",
+    "/config",
+    "/stats/errors",
+    "/metrics",
+    "/research",
+    "/map",
+    "/extract",
+    "/crawl",
+    "/scrape",
+    "/healthz",
+    "/readyz",
+    "/mcp",
+)
+
+
+def router_paths() -> set[str]:
+    """Every path the HTTP router serves, including the nested MCP endpoint."""
+    paths = set(re.findall(r'\.route\(\s*"(/[^"]*)"', ROUTER))
+    mcp = re.search(r'pub const PATH: &str = "(/[^"]*)";', MCP_HTTP)
+    if mcp is None:
+        raise AssertionError("no MCP PATH constant in src/web/mcp_http.rs")
+    paths.add(mcp.group(1))
+    return paths
 
 METHODS = ("get", "post", "put", "patch", "delete")
 SCHEMAS = SPEC["components"]["schemas"]
@@ -112,6 +141,38 @@ class OpenApiContractTests(unittest.TestCase):
         max_queries = documented_params("/research")["max_queries"]["schema"]["maximum"]
         self.assertEqual(max_queries, int(research.group(1)))
 
+    def test_autocomplete_query_is_optional_and_truncated(self) -> None:
+        parameters = SPEC["components"]["parameters"]
+        for path in ("/search", "/research"):
+            self.assertEqual(documented_params(path)["q"], {"$ref": "#/components/parameters/Q"})
+        self.assertTrue(parameters["Q"]["required"])
+        query = documented_params("/autocompleter")["q"]
+        self.assertEqual(query, {"$ref": "#/components/parameters/AutocompleteQ"})
+        prefix = parameters["AutocompleteQ"]
+        self.assertFalse(prefix["required"])
+        limit = constant("MAX_AUTOCOMPLETE_QUERY_CHARS", "web/handlers.rs")
+        self.assertEqual(prefix["schema"], {"type": "string", "maxLength": limit})
+        self.assertIn("truncat", prefix["description"].lower())
+        invalid = SPEC["paths"]["/autocompleter"]["get"]["responses"]["400"]
+        self.assertIn("locale", invalid["description"])
+        self.assertEqual(
+            invalid["content"]["application/json"]["schema"],
+            {"$ref": "#/components/schemas/Error"},
+        )
+
+    def test_post_rejections_match_the_router(self) -> None:
+        for path in ("/search", "/scrape", "/research"):
+            responses = SPEC["paths"][path]["post"]["responses"]
+            for status in ("408", "413", "415", "429"):
+                with self.subTest(path=path, status=status):
+                    content = responses[status]["content"]
+                    self.assertEqual(
+                        content["application/json"]["schema"],
+                        {"$ref": "#/components/schemas/Error"},
+                    )
+        timeout = SPEC["paths"]["/mcp"]["post"]["responses"]["408"]
+        self.assertEqual(timeout["content"]["text/plain"]["schema"], {"type": "string"})
+
     def test_search_modes_match_the_settings_enum(self) -> None:
         source = (ROOT / "src" / "settings.rs").read_text(encoding="utf-8")
         enum = re.search(r"pub enum SearchMode \{(.*?)\n\}", source, re.S)
@@ -142,12 +203,34 @@ class OpenApiContractTests(unittest.TestCase):
             ("QueryUnderstanding", "query.rs"),
             ("QueryTerm", "query.rs"),
             ("EngineStats", "engine/state.rs"),
+            ("EngineReadiness", "diagnostics.rs"),
         ):
             code = (ROOT / "src" / source).read_text(encoding="utf-8")
             struct = re.search(rf"pub struct {name} \{{(.*?)\n\}}", code, re.S)
             self.assertIsNotNone(struct, name)
             fields = set(re.findall(r"^    pub ([a-z_]+):", struct.group(1), re.M))
             self.assertEqual(set(SPEC["components"]["schemas"][name]["properties"]), fields, name)
+
+    def test_readiness_schema_matches_the_serialized_struct(self) -> None:
+        fields = struct_fields("Readiness", "diagnostics.rs")
+        schema = SCHEMAS["Readiness"]
+        self.assertEqual(set(schema["properties"]), set(fields))
+        for field in schema["required"]:
+            self.assertNotIn("skip_serializing_if", fields[field], field)
+        self.assertNotIn("settings_schema_version", schema["required"])
+
+    def test_mcp_documents_every_transport_method(self) -> None:
+        operations = SPEC["paths"]["/mcp"]
+        self.assertEqual(set(operations), {"get", "post", "delete"})
+        for method, operation in operations.items():
+            headers = {
+                parameter["name"]: parameter["required"]
+                for parameter in operation["parameters"]
+                if parameter["in"] == "header"
+            }
+            self.assertEqual(headers["Mcp-Session-Id"], method != "post", method)
+        self.assertIn("202", operations["delete"]["responses"])
+        self.assertIn("text/event-stream", operations["get"]["responses"]["200"]["content"])
 
     def test_every_operation_has_a_unique_id(self) -> None:
         ids = [
@@ -163,6 +246,7 @@ class OpenApiContractTests(unittest.TestCase):
 
     def test_parameters_match_the_handler_structs(self) -> None:
         for path, name, source in (
+            ("/autocompleter", "AutocompleteParams", "web/handlers.rs"),
             ("/scrape", "ScrapeParams", "web/scrape_api.rs"),
             ("/crawl", "CrawlParams", "web/crawl_api.rs"),
             ("/research", "ResearchParams", "web/handlers.rs"),
@@ -244,9 +328,18 @@ class OpenApiContractTests(unittest.TestCase):
                 self.assertEqual(body, {"$ref": "#/components/schemas/Error"}, f"{path} {status}")
 
     def test_documented_paths_are_routes_of_the_router(self) -> None:
-        routes = set(re.findall(r'\.route\(\s*"(/[^"]*)"', ROUTER))
+        routes = router_paths()
         for path in SPEC["paths"]:
             self.assertIn(path, routes, f"{path} is documented but not routed")
+
+    def test_machine_facing_routes_are_documented(self) -> None:
+        # Reverse direction of the test above: every machine-facing HTTP route
+        # (the JSON API plus /metrics and the MCP transport) must appear in the
+        # spec, so the frozen contract cannot silently drop an endpoint.
+        routes = router_paths()
+        for path in MACHINE_FACING_PATHS:
+            self.assertIn(path, routes, f"{path} is routed but not machine-facing-listed")
+            self.assertIn(path, SPEC["paths"], f"{path} is routed but not documented")
 
 
 if __name__ == "__main__":

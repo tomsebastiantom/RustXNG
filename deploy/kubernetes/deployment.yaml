@@ -1,0 +1,108 @@
+# Production Kubernetes Deployment for RustXNG.
+#
+# Apply order: the settings Secret first, then this file with service.yaml,
+# pdb.yaml and networkpolicy.yaml.
+#
+# The Secret `rustxng-settings` must contain settings.toml under the key
+# `settings.toml`, including server.secret_key and mcp.auth_token:
+#   kubectl create secret generic rustxng-settings --from-file=settings.toml=settings.toml
+# Never commit that file. Internet-facing setup: see deploy/README.md.
+# Set [search].local_index_path = "/var/lib/rustxng/index-docs" in settings.toml.
+#
+# The index PVC `rustxng-index` must allow writes by uid/gid 10001 (the
+# image's `searxng` user); set fsGroup: 10001 below so Kubernetes handles it.
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rustxng
+  labels:
+    app: rustxng
+spec:
+  # MCP HTTP sessions are pod-local: scale out only with mcp.http = false
+  # or an ingress that holds each client on one pod.
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: rustxng
+  template:
+    metadata:
+      labels:
+        app: rustxng
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: rustxng
+          # Pin a release or ghcr.io/rustxng/rustxng@sha256:<digest>; RC tags look like :1.0.0-rc.4
+          image: ghcr.io/rustxng/rustxng:1.0.0
+          # IfNotPresent suits immutable tags and digests; use Always for a tag that can move.
+          imagePullPolicy: IfNotPresent
+          args: ["--bind", "0.0.0.0", "--port", "29483", "--config", "/app/settings.toml"]
+          ports:
+            - name: http
+              containerPort: 29483
+              protocol: TCP
+          env:
+            - name: SEARXNG_SETTINGS_PATH
+              value: /app/settings.toml
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 250m
+              memory: 128Mi
+            limits:
+              cpu: "2"
+              memory: 512Mi
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: config
+              mountPath: /app/settings.toml
+              subPath: settings.toml
+              readOnly: true
+            - name: index
+              mountPath: /var/lib/rustxng
+            - name: tmp
+              mountPath: /tmp
+      terminationGracePeriodSeconds: 20
+      volumes:
+        - name: config
+          secret:
+            secretName: rustxng-settings
+        - name: index
+          persistentVolumeClaim:
+            claimName: rustxng-index
+        - name: tmp
+          emptyDir:
+            medium: Memory

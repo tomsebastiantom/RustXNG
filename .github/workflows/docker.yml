@@ -105,6 +105,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     outputs:
       image: ${{ steps.manifest.outputs.image }}
       digest: ${{ steps.manifest.outputs.digest }}
@@ -145,3 +147,58 @@ jobs:
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "image=$image" >> "$GITHUB_OUTPUT"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        id: syft
+        with:
+          syft-version: v1.42.4
+      - name: Generate a CycloneDX SBOM for both image platforms
+        env:
+          SYFT: ${{ steps.syft.outputs.cmd }}
+          IMAGE: ${{ steps.manifest.outputs.image }}
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            "$SYFT" scan "registry:$IMAGE@$DIGEST" --platform "linux/$arch" \
+              --output "cyclonedx-json@1.5=$RUNNER_TEMP/image-$arch.cdx.json"
+          done
+          # attest-sbom recognises CycloneDX only when serialNumber is present, so
+          # derive a stable URN from the image digest instead of dropping it.
+          hex="${DIGEST#sha256:}"
+          serial="urn:uuid:${hex:0:8}-${hex:8:4}-${hex:12:4}-${hex:16:4}-${hex:20:12}"
+          jq -s --arg image "$IMAGE" --arg digest "$DIGEST" --arg serial "$serial" '
+            def namespace($arch):
+              walk(
+                if type == "object" then
+                  with_entries(
+                    if .key == "bom-ref" or .key == "ref" then .value |= ($arch + ":" + .)
+                    elif .key == "dependsOn" or .key == "provides" then .value |= map($arch + ":" + .)
+                    else . end
+                  )
+                else . end
+              );
+            [.[0] | namespace("linux/amd64")] + [.[1] | namespace("linux/arm64")] |
+            . as $platforms |
+            $platforms[0] | .serialNumber = $serial |
+            .metadata.component = {
+              type: "container", name: $image, version: $digest, "bom-ref": $digest
+            } |
+            .components = ($platforms | map(.metadata.component + {components: (.components // [])})) |
+            .dependencies = (
+              [{ref: $digest, dependsOn: ($platforms | map(.metadata.component."bom-ref"))}] +
+              ($platforms | map(.dependencies // []) | add)
+            )
+          ' "$RUNNER_TEMP/image-amd64.cdx.json" "$RUNNER_TEMP/image-arm64.cdx.json" > image.cdx.json
+      - name: Attest CycloneDX SBOM on the image digest
+        uses: actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2.4.0
+        with:
+          sbom-path: image.cdx.json
+          subject-name: ${{ steps.manifest.outputs.image }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+      - name: Attest build provenance on the image digest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.manifest.outputs.image }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true

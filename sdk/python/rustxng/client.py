@@ -11,13 +11,14 @@ current and future servers.
 
 from __future__ import annotations
 
+import codecs
 import json
 import re
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Iterable, Iterator, Mapping
-from http.client import HTTPResponse
+from http.client import HTTPException, HTTPResponse
 from types import TracebackType
 from typing import Any
 
@@ -129,34 +130,30 @@ def _join(value: str | Iterable[str]) -> str:
 
 
 def _iter_sse_lines(response: HTTPResponse) -> Iterator[str]:
-    """Yield decoded lines for any of the SSE terminators: ``\\r\\n``, ``\\n``,
-    ``\\r``.
-
-    A trailing ``\\r`` is held back until more data arrives so ``\\r\\n`` is
-    never read as two line breaks. A line longer than ``SSE_MAX_LINE_CHARS``
-    is rejected instead of buffered forever.
-    """
+    """Yield decoded SSE lines without waiting for the read buffer to fill."""
+    read_chunk = getattr(response, "read1", response.read)
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     buffer = ""
+    skip_lf = False
     while True:
-        chunk = response.read(_SSE_READ_CHUNK)
-        if not chunk:
-            break
-        buffer += chunk.decode("utf-8", errors="replace")
-        while True:
-            match = _SSE_LINE_TERMINATOR.search(buffer)
-            if match is None:
-                break
-            if match.group(0) == "\r" and match.end() == len(buffer):
-                # May be the first half of a CRLF arriving in the next chunk.
-                break
+        chunk = read_chunk(_SSE_READ_CHUNK)
+        decoded = decoder.decode(chunk, final=not chunk)
+        if decoded and skip_lf:
+            decoded = decoded.removeprefix("\n")
+            skip_lf = False
+        buffer += decoded
+        while (match := _SSE_LINE_TERMINATOR.search(buffer)) is not None:
+            skip_lf = match.group(0) == "\r" and match.end() == len(buffer)
             line, buffer = buffer[: match.start()], buffer[match.end() :]
             if len(line) > SSE_MAX_LINE_CHARS:
                 raise RustXNGError(f"SSE line exceeds {SSE_MAX_LINE_CHARS} characters")
             yield line
         if len(buffer) > SSE_MAX_LINE_CHARS:
             raise RustXNGError(f"SSE line exceeds {SSE_MAX_LINE_CHARS} characters")
-    if buffer:
-        yield buffer[:-1] if buffer.endswith("\r") else buffer
+        if not chunk:
+            if buffer:
+                yield buffer
+            return
 
 
 def _parse_sse(response: HTTPResponse) -> Iterator[dict[str, Any]]:
@@ -167,7 +164,7 @@ def _parse_sse(response: HTTPResponse) -> Iterator[dict[str, Any]]:
     ``event:``/``data:`` state resets on every blank line, but a frame is only
     dispatched when it collected at least one ``data:`` line (a lone
     ``event:`` line carries no payload). ``data`` holds the decoded JSON value
-    when the payload parses, otherwise the raw string.
+    for research events. Other events can carry raw text.
     """
     event: str | None = None
     data_lines: list[str] = []
@@ -182,8 +179,12 @@ def _parse_sse(response: HTTPResponse) -> Iterator[dict[str, Any]]:
         payload = "\n".join(data_lines)
         try:
             data: Any = json.loads(payload)
-        except ValueError:
+        except ValueError as exc:
+            if event in {"stage", "query", "source", "evidence", "warning", "done"}:
+                raise RustXNGError(f"invalid JSON in research {event} event") from exc
             data = payload
+        if event == "done" and isinstance(data, dict) and data.get("type") == "done":
+            data = data.get("report", data)
         frame = {"event": event or "message", "data": data}
         event = None
         data_lines = []
@@ -276,17 +277,21 @@ class RustXNGClient:
     ) -> urllib.request.Request:
         url = self._base_url + path
         if params:
-            clean = {key: value for key, value in params.items() if value is not None}
+            clean = {
+                key: int(value) if isinstance(value, bool) else value
+                for key, value in params.items()
+                if value is not None
+            }
             url += "?" + urllib.parse.urlencode(clean)
         data = None
         request_headers = {"accept": "application/json"}
         # Per-request headers win over client headers, which win over defaults.
-        request_headers.update(self._headers)
+        request_headers.update((name.lower(), value) for name, value in self._headers.items())
         if json_body is not None:
             data = json.dumps(json_body).encode("utf-8")
             request_headers["content-type"] = "application/json"
         if headers:
-            request_headers.update(headers)
+            request_headers.update((name.lower(), value) for name, value in headers.items())
         return urllib.request.Request(url, data=data, method=method, headers=request_headers)
 
     def _urlopen(self, request: urllib.request.Request) -> Any:
@@ -305,6 +310,8 @@ class RustXNGClient:
                     f"request timed out after {self._timeout:g}s"
                 ) from exc
             raise RustXNGError(f"request failed: {exc.reason}") from exc
+        except (OSError, HTTPException) as exc:
+            raise RustXNGError(f"request failed: {exc}") from exc
 
     def _fetch(
         self,
@@ -323,15 +330,33 @@ class RustXNGClient:
             response = self._urlopen(request)
         except urllib.error.HTTPError as exc:
             with exc:
-                return exc.code, exc.headers, exc.read().decode("utf-8", errors="replace")
+                return exc.code, exc.headers, self._read_body(exc)
         with response:
-            try:
-                body = response.read()
-            except TimeoutError as exc:
-                raise RustXNGTimeoutError(
-                    f"request timed out after {self._timeout:g}s"
-                ) from exc
-            return response.status, response.headers, body.decode("utf-8", errors="replace")
+            return response.status, response.headers, self._read_body(response)
+
+    def _read_body(self, response: HTTPResponse) -> str:
+        try:
+            return response.read().decode("utf-8", errors="replace")
+        except TimeoutError as exc:
+            raise RustXNGTimeoutError(
+                f"request timed out after {self._timeout:g}s"
+            ) from exc
+        except (OSError, HTTPException) as exc:
+            raise RustXNGError(f"response read failed: {exc}") from exc
+
+    @staticmethod
+    def _check_media_type(headers: Any, *expected: str) -> str:
+        media_type = headers.get("content-type", "").partition(";")[0].strip().lower()
+        if media_type not in expected:
+            raise RustXNGError(f"unexpected response media type: {media_type or '(missing)'}")
+        return media_type
+
+    @staticmethod
+    def _decode_json(body: str) -> Any:
+        try:
+            return json.loads(body)
+        except ValueError as exc:
+            raise RustXNGError("invalid JSON response") from exc
 
     @staticmethod
     def _http_error(status: int, headers: Any, body: str) -> RustXNGHTTPError:
@@ -359,7 +384,8 @@ class RustXNGClient:
         )
         if status not in ok:
             raise self._http_error(status, headers, body)
-        return json.loads(body) if body else None
+        self._check_media_type(headers, "application/json")
+        return self._decode_json(body)
 
     def _open_stream(
         self,
@@ -382,7 +408,7 @@ class RustXNGClient:
             response = self._urlopen(request)
         except urllib.error.HTTPError as exc:
             with exc:
-                body = exc.read().decode("utf-8", errors="replace")
+                body = self._read_body(exc)
                 raise self._http_error(exc.code, exc.headers, body) from None
         return response
 
@@ -404,7 +430,8 @@ class RustXNGClient:
         status, headers, body = self._fetch("GET", "/readyz")
         if status not in (200, 503):
             raise self._http_error(status, headers, body)
-        return Readiness.from_dict(json.loads(body))
+        self._check_media_type(headers, "application/json")
+        return Readiness.from_dict(self._decode_json(body))
 
     def search(
         self,
@@ -412,6 +439,10 @@ class RustXNGClient:
         *,
         categories: str | Iterable[str] | None = None,
         engines: str | Iterable[str] | None = None,
+        enabled_engines: str | Iterable[str] | None = None,
+        disabled_engines: str | Iterable[str] | None = None,
+        enabled_plugins: str | Iterable[str] | None = None,
+        disabled_plugins: str | Iterable[str] | None = None,
         language: str | None = None,
         pageno: int = 1,
         time_range: str | None = None,
@@ -422,6 +453,15 @@ class RustXNGClient:
         tokenizer: str | None = None,
         max_tokens: int | None = None,
         include_raw_content: bool = False,
+        max_results: int | None = None,
+        include_domains: str | Iterable[str] | None = None,
+        exclude_domains: str | Iterable[str] | None = None,
+        strict_engines: bool = False,
+        full: bool = False,
+        strategy: str | None = None,
+        timeout_limit: float | None = None,
+        locale: str | None = None,
+        accept_language: str | None = None,
     ) -> SearchResponse:
         """Search the web (SearXNG-compatible JSON).
 
@@ -432,8 +472,15 @@ class RustXNGClient:
         params: dict[str, Any] = {"q": q, "format": "json", "pageno": pageno}
         if categories is not None:
             params["categories"] = _join(categories)
-        if engines is not None:
-            params["engines"] = _join(engines)
+        for name, values in (
+            ("engines", engines),
+            ("enabled_engines", enabled_engines),
+            ("disabled_engines", disabled_engines),
+            ("enabled_plugins", enabled_plugins),
+            ("disabled_plugins", disabled_plugins),
+        ):
+            if values is not None:
+                params[name] = _join(values)
         if language is not None:
             params["language"] = language
         if time_range is not None:
@@ -452,6 +499,24 @@ class RustXNGClient:
             params["tokenizer"] = tokenizer
         if max_tokens is not None:
             params["max_tokens"] = int(max_tokens)
+        if max_results is not None:
+            params["max_results"] = int(max_results)
+        if include_domains is not None:
+            params["include_domains"] = _join(include_domains)
+        if exclude_domains is not None:
+            params["exclude_domains"] = _join(exclude_domains)
+        if strict_engines:
+            params["strict_engines"] = "1"
+        if full:
+            params["full"] = "1"
+        if strategy is not None:
+            params["strategy"] = strategy
+        if timeout_limit is not None:
+            params["timeout_limit"] = timeout_limit
+        if locale is not None:
+            params["locale"] = locale
+        if accept_language is not None:
+            params["accept_language"] = accept_language
         data = self._request_json("GET", "/search", params=params)
         return SearchResponse.from_dict(data)
 
@@ -467,6 +532,8 @@ class RustXNGClient:
         if_none_match: str | None = None,
         tokenizer: str | None = None,
         max_tokens: int | None = None,
+        chunk_tokens: int | None = None,
+        chunk_overlap: int | None = None,
     ) -> ScrapeResult:
         """Fetch one page and return it in the requested formats."""
         params: dict[str, Any] = {"url": url}
@@ -486,6 +553,10 @@ class RustXNGClient:
             params["tokenizer"] = tokenizer
         if max_tokens is not None:
             params["max_tokens"] = int(max_tokens)
+        if chunk_tokens is not None:
+            params["chunk_tokens"] = int(chunk_tokens)
+        if chunk_overlap is not None:
+            params["chunk_overlap"] = int(chunk_overlap)
         data = self._request_json("GET", "/scrape", params=params)
         return ScrapeResult.from_dict(data)
 
@@ -501,6 +572,8 @@ class RustXNGClient:
         if_none_match: str | None = None,
         tokenizer: str | None = None,
         max_tokens: int | None = None,
+        chunk_tokens: int | None = None,
+        chunk_overlap: int | None = None,
     ) -> ScrapeBatchReport:
         """Fetch up to 16 pages in one batch; results come back in request
         order and one failing URL never fails the batch."""
@@ -521,6 +594,10 @@ class RustXNGClient:
             body["tokenizer"] = tokenizer
         if max_tokens is not None:
             body["max_tokens"] = int(max_tokens)
+        if chunk_tokens is not None:
+            body["chunk_tokens"] = int(chunk_tokens)
+        if chunk_overlap is not None:
+            body["chunk_overlap"] = int(chunk_overlap)
         data = self._request_json("POST", "/scrape", json_body=body)
         return ScrapeBatchReport.from_dict(data)
 
@@ -537,6 +614,9 @@ class RustXNGClient:
         include_paths: str | Iterable[str] | None = None,
         exclude_paths: str | Iterable[str] | None = None,
         accept_language: str | None = None,
+        include_chunks: bool = False,
+        tokenizer: str | None = None,
+        max_tokens: int | None = None,
     ) -> CrawlReport:
         """Crawl one site breadth-first within the same origin."""
         params: dict[str, Any] = {"url": url}
@@ -558,6 +638,12 @@ class RustXNGClient:
             params["exclude_paths"] = _join(exclude_paths)
         if accept_language is not None:
             params["accept_language"] = accept_language
+        if include_chunks:
+            params["include_chunks"] = "1"
+        if tokenizer is not None:
+            params["tokenizer"] = tokenizer
+        if max_tokens is not None:
+            params["max_tokens"] = int(max_tokens)
         data = self._request_json("GET", "/crawl", params=params)
         return CrawlReport.from_dict(data)
 
@@ -608,6 +694,7 @@ class RustXNGClient:
         max_tokens: int | None,
         tokenizer: str | None,
         queries: Iterable[str] | None,
+        include_evidence: bool | None,
     ) -> dict[str, Any]:
         """Collect the set research options; unset options are omitted."""
         payload: dict[str, Any] = {}
@@ -627,6 +714,8 @@ class RustXNGClient:
             payload["tokenizer"] = tokenizer
         if queries is not None:
             payload["queries"] = [str(query) for query in queries]
+        if include_evidence is not None:
+            payload["include_evidence"] = include_evidence
         return payload
 
     @staticmethod
@@ -649,6 +738,7 @@ class RustXNGClient:
         max_tokens: int | None = None,
         tokenizer: str | None = None,
         queries: Iterable[str] | None = None,
+        include_evidence: bool | None = None,
     ) -> ResearchReport:
         """Deep research: plan sub-queries, search, fetch, synthesise.
 
@@ -664,6 +754,7 @@ class RustXNGClient:
             max_tokens=max_tokens,
             tokenizer=tokenizer,
             queries=queries,
+            include_evidence=include_evidence,
         )
         if self._research_uses_post(payload):
             data = self._request_json("POST", "/research", json_body={"question": q, **payload})
@@ -683,13 +774,13 @@ class RustXNGClient:
         max_tokens: int | None = None,
         tokenizer: str | None = None,
         queries: Iterable[str] | None = None,
+        include_evidence: bool | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Like ``research`` but consumes the run as an SSE stream.
 
         Yields one ``{"event": ..., "data": ...}`` dict per frame with the
-        ``data`` payload decoded from JSON when possible. A server without SSE
-        support (current releases) answers with plain JSON; that answer is
-        surfaced as a single ``done`` event.
+        ``data`` payload decoded from JSON for research events. The ``done``
+        event carries the report for both SSE and plain JSON responses.
         """
         payload = self._research_payload(
             max_queries=max_queries,
@@ -700,15 +791,24 @@ class RustXNGClient:
             max_tokens=max_tokens,
             tokenizer=tokenizer,
             queries=queries,
+            include_evidence=include_evidence,
         )
         if self._research_uses_post(payload):
             response = self._open_stream("POST", "/research", json_body={"question": q, **payload})
         else:
             response = self._open_stream("GET", "/research", params={"q": q, **payload})
         with response:
-            content_type = response.headers.get_content_type() if response.headers else ""
+            content_type = self._check_media_type(
+                response.headers, "application/json", "text/event-stream"
+            )
             if content_type == "application/json":
-                body = response.read().decode("utf-8", errors="replace")
-                yield {"event": "done", "data": json.loads(body)}
+                yield {"event": "done", "data": self._decode_json(self._read_body(response))}
                 return
-            yield from _parse_sse(response)
+            try:
+                yield from _parse_sse(response)
+            except TimeoutError as exc:
+                raise RustXNGTimeoutError(
+                    f"request timed out after {self._timeout:g}s"
+                ) from exc
+            except (OSError, HTTPException) as exc:
+                raise RustXNGError(f"research stream read failed: {exc}") from exc

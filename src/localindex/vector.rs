@@ -1,11 +1,12 @@
 //! Optional embedding vectors kept next to a local index.
 //!
 //! Layout of the file, little-endian: magic, version, dimension and count,
-//! then per entry the URL length, the URL and the normalized vector, and
-//! finally the SHA-256 of everything before it.
+//! then per entry the URL length, the URL, an optional input fingerprint
+//! (version 2), and the normalized vector, followed by the SHA-256 of
+//! everything before it.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{BinaryHeap, HashMap, HashSet, hash_map::Entry};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
@@ -13,6 +14,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
+use tantivy::schema::{Field, Value};
 
 use super::files::{check_size, open_regular};
 use super::maintenance::write_atomic;
@@ -22,12 +24,17 @@ use super::{Hit, LocalIndex, MAX_INDEX_URL_BYTES, MAX_SEARCH_WINDOW};
 pub const VECTORS_FILE: &str = "vectors.bin";
 
 const MAGIC: &[u8; 4] = b"RXV1";
-const VERSION: u32 = 1;
+const VERSION_V1: u32 = 1;
+const VERSION_V2: u32 = 2;
 const HEADER_BYTES: usize = 16;
 const CHECKSUM_BYTES: usize = 32;
 const MAX_DIMENSION: usize = 65_536;
-const MAX_VECTOR_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_VECTORS: usize = 1_000_000;
+/// Largest encoded vector file accepted or written.
+pub const MAX_VECTOR_BYTES: u64 = 256 * 1024 * 1024;
+/// Largest vector count accepted or written.
+pub const MAX_VECTORS: usize = 1_000_000;
+/// Bytes every encoded vector file needs before its first entry.
+pub const VECTOR_FILE_BASE_BYTES: u64 = (HEADER_BYTES + CHECKSUM_BYTES) as u64;
 /// Rank constant of reciprocal rank fusion.
 const RRF_K: f32 = 60.0;
 /// Fewest candidates taken from each ranking before fusion.
@@ -38,7 +45,32 @@ const MIN_CANDIDATES: usize = 50;
 pub struct VectorStore {
     dimension: usize,
     urls: Vec<String>,
+    fingerprints: Vec<Option<u64>>,
+    positions: HashMap<String, usize>,
     values: Vec<f32>,
+}
+
+/// Embedding input built from the stored page fields.
+///
+/// This is the exact text embedded by `rustxng-index embed`: title, newline,
+/// then the snippet when present, otherwise the body, capped by characters.
+pub fn embedding_input(title: &str, snippet: &str, body: &str) -> String {
+    let text = if snippet.trim().is_empty() {
+        body
+    } else {
+        snippet
+    };
+    [title, "\n", text]
+        .into_iter()
+        .flat_map(str::chars)
+        .take(8_000)
+        .collect()
+}
+
+/// Stable 64-bit fingerprint of one embedding input.
+pub fn input_fingerprint(input: &str) -> u64 {
+    let digest = Sha256::digest(input.as_bytes());
+    u64::from_le_bytes(digest[..8].try_into().expect("digest has eight bytes"))
 }
 
 impl VectorStore {
@@ -81,6 +113,18 @@ impl VectorStore {
         write_atomic(&index_dir.join(VECTORS_FILE), &bytes)
     }
 
+    /// Replaces vectors atomically in version 2, with input fingerprints.
+    pub fn save_atomic_with_fingerprints(
+        index_dir: &Path,
+        entries: &[(String, u64, Vec<f32>)],
+    ) -> Result<(), String> {
+        let mut encoder = VectorEncoder::new();
+        for (url, fingerprint, vector) in entries {
+            encoder.push(url, *fingerprint, vector)?;
+        }
+        encoder.save_atomic(index_dir)
+    }
+
     fn encode(entries: &[(String, Vec<f32>)]) -> Result<Vec<u8>, String> {
         let dimension = entries.first().map_or(0, |(_, vector)| vector.len());
         if !entries.is_empty() && !(1..=MAX_DIMENSION).contains(&dimension) {
@@ -106,7 +150,7 @@ impl VectorStore {
         }
         let mut bytes = Vec::with_capacity(size as usize);
         bytes.extend_from_slice(MAGIC);
-        for value in [VERSION, dimension as u32, count] {
+        for value in [VERSION_V1, dimension as u32, count] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         let mut seen = HashSet::with_capacity(entries.len());
@@ -128,13 +172,13 @@ impl VectorStore {
         Ok(bytes)
     }
 
-    fn header(header: &[u8], size: usize) -> Result<(usize, usize), String> {
+    fn header(header: &[u8], size: usize) -> Result<(u32, usize, usize), String> {
         if size < HEADER_BYTES + CHECKSUM_BYTES || !header.starts_with(MAGIC) {
             return Err("not a vector file".to_string());
         }
         let mut rest = &header[MAGIC.len()..];
         let version = take_u32(&mut rest)?;
-        if version != VERSION {
+        if !(VERSION_V1..=VERSION_V2).contains(&version) {
             return Err(format!("unsupported vector file version {version}"));
         }
         let dimension = take_u32(&mut rest)? as usize;
@@ -145,14 +189,15 @@ impl VectorStore {
         if count > MAX_VECTORS {
             return Err("too many vectors".to_string());
         }
-        if count > (size - HEADER_BYTES - CHECKSUM_BYTES) / (4 + 4 * dimension) {
+        let entry_overhead = if version == VERSION_V2 { 12 } else { 4 };
+        if count > (size - HEADER_BYTES - CHECKSUM_BYTES) / (entry_overhead + 4 * dimension) {
             return Err("truncated vector file".to_string());
         }
-        Ok((dimension, count))
+        Ok((version, dimension, count))
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, String> {
-        let (dimension, count) = Self::header(bytes, bytes.len())?;
+        let (version, dimension, count) = Self::header(bytes, bytes.len())?;
         let (content, checksum) = bytes.split_at(bytes.len() - CHECKSUM_BYTES);
         if Sha256::digest(content)[..] != *checksum {
             return Err("checksum mismatch".to_string());
@@ -160,6 +205,8 @@ impl VectorStore {
         let mut rest = &content[HEADER_BYTES..];
         let mut seen = HashSet::with_capacity(count);
         let mut urls = Vec::with_capacity(count);
+        let mut fingerprints = Vec::with_capacity(count);
+        let mut positions = HashMap::with_capacity(count);
         let mut values = Vec::with_capacity(count * dimension);
         for _ in 0..count {
             let length = take_u32(&mut rest)? as usize;
@@ -171,7 +218,12 @@ impl VectorStore {
             if !seen.insert(url) {
                 return Err(format!("duplicate vector for {url}"));
             }
+            let fingerprint = (version == VERSION_V2)
+                .then(|| take_u64(&mut rest))
+                .transpose()?;
+            positions.insert(url.to_string(), urls.len());
             urls.push(url.to_string());
+            fingerprints.push(fingerprint);
             let start = values.len();
             let (components, _) = take(&mut rest, 4 * dimension)?.as_chunks();
             values.extend(components.iter().copied().map(f32::from_le_bytes));
@@ -185,6 +237,8 @@ impl VectorStore {
         Ok(Self {
             dimension,
             urls,
+            fingerprints,
+            positions,
             values,
         })
     }
@@ -202,6 +256,12 @@ impl VectorStore {
         self.dimension
     }
 
+    /// Input fingerprint of a vector; nested none means a legacy version-1 vector.
+    pub fn fingerprint(&self, url: &str) -> Option<Option<u64>> {
+        let position = *self.positions.get(url)?;
+        self.fingerprints.get(position).copied()
+    }
+
     pub fn urls(&self) -> impl Iterator<Item = &str> {
         self.urls.iter().map(String::as_str)
     }
@@ -210,34 +270,173 @@ impl VectorStore {
     ///
     /// A query that is zero, not finite or of another dimension matches nothing.
     pub fn search(&self, query_vec: &[f32], top_k: usize) -> Vec<(String, f32)> {
-        if top_k == 0 || self.is_empty() || query_vec.len() != self.dimension {
+        if top_k == 0 {
             return Vec::new();
         }
-        let Some(query) = normalized(query_vec) else {
-            return Vec::new();
-        };
-        let mut scored: Vec<(usize, f32)> = self
-            .values
-            .chunks_exact(self.dimension)
-            .map(|vector| dot(vector, &query))
-            .enumerate()
-            .filter(|(_, score)| score.is_finite())
-            .collect();
-        let order = |left: &(usize, f32), right: &(usize, f32)| -> Ordering {
-            right
-                .1
-                .total_cmp(&left.1)
-                .then_with(|| self.urls[left.0].cmp(&self.urls[right.0]))
-        };
-        if top_k < scored.len() {
-            scored.select_nth_unstable_by(top_k, order);
-            scored.truncate(top_k);
-        }
-        scored.sort_unstable_by(order);
-        scored
-            .into_iter()
-            .map(|(entry, score)| (self.urls[entry].clone(), score))
+        self.ranked(query_vec)
+            .take(top_k)
+            .map(|(url, score)| (url.to_string(), score))
             .collect()
+    }
+
+    /// Every URL by falling similarity, ordered only as far as it is read.
+    fn ranked(&self, query_vec: &[f32]) -> impl Iterator<Item = (&str, f32)> {
+        let query =
+            normalized(query_vec).filter(|query| !self.is_empty() && query.len() == self.dimension);
+        let scored: Vec<Scored<'_>> = query
+            .iter()
+            .flat_map(|query| {
+                self.values
+                    .chunks_exact(self.dimension)
+                    .map(|vector| dot(vector, query))
+            })
+            .zip(&self.urls)
+            .map(|(score, url)| Scored { score, url })
+            .filter(|scored| scored.score.is_finite())
+            .collect();
+        let mut heap = BinaryHeap::from(scored);
+        std::iter::from_fn(move || heap.pop().map(|best| (best.url, best.score)))
+    }
+}
+
+/// A similarity ordered for a max-heap; equal scores go by URL.
+struct Scored<'a> {
+    score: f32,
+    url: &'a str,
+}
+
+impl Ord for Scored<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| other.url.cmp(self.url))
+    }
+}
+
+impl PartialOrd for Scored<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Scored<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Scored<'_> {}
+
+/// Encoded byte length of one version-2 vector entry.
+pub fn encoded_v2_entry_bytes(url: &str, dimension: usize) -> Result<u64, String> {
+    super::check_url_size(url)?;
+    if !(1..=MAX_DIMENSION).contains(&dimension) {
+        return Err(format!("unsupported vector dimension {dimension}"));
+    }
+    let vector_bytes = dimension
+        .checked_mul(4)
+        .ok_or("vector file exceeds its size limit")?;
+    Ok(4_u64
+        .saturating_add(url.len() as u64)
+        .saturating_add(8)
+        .saturating_add(vector_bytes as u64))
+}
+
+/// Incremental version-2 vector encoder with its cumulative size checked first.
+pub struct VectorEncoder {
+    bytes: Vec<u8>,
+    seen: HashSet<String>,
+    dimension: Option<usize>,
+    count: usize,
+}
+
+impl Default for VectorEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VectorEncoder {
+    pub fn new() -> Self {
+        let mut bytes = Vec::with_capacity(HEADER_BYTES);
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&VERSION_V2.to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        Self {
+            bytes,
+            seen: HashSet::new(),
+            dimension: None,
+            count: 0,
+        }
+    }
+
+    /// Adds one vector after checking that the encoded file stays in budget.
+    pub fn push(&mut self, url: &str, fingerprint: u64, vector: &[f32]) -> Result<(), String> {
+        self.push_within_limit(url, fingerprint, vector, MAX_VECTOR_BYTES)
+    }
+
+    fn push_within_limit(
+        &mut self,
+        url: &str,
+        fingerprint: u64,
+        vector: &[f32],
+        max_bytes: u64,
+    ) -> Result<(), String> {
+        if self.count >= MAX_VECTORS {
+            return Err("too many vectors".to_string());
+        }
+        if self.seen.contains(url) {
+            return Err(format!("duplicate vector for {url}"));
+        }
+        let dimension = vector.len();
+        if !(1..=MAX_DIMENSION).contains(&dimension) {
+            return Err(format!("unsupported vector dimension {dimension}"));
+        }
+        if let Some(expected) = self.dimension
+            && dimension != expected
+        {
+            return Err(format!(
+                "vector for {url} has dimension {dimension}, expected {expected}"
+            ));
+        }
+        let addition = encoded_v2_entry_bytes(url, dimension)?;
+        let encoded_size = (self.bytes.len() as u64)
+            .saturating_add(addition)
+            .saturating_add(CHECKSUM_BYTES as u64);
+        if encoded_size > max_bytes {
+            return Err("vector file exceeds its size limit".to_string());
+        }
+        let vector =
+            normalized(vector).ok_or_else(|| format!("vector for {url} is zero or not finite"))?;
+        self.dimension.get_or_insert(dimension);
+        self.count += 1;
+        self.seen.insert(url.to_string());
+        self.bytes
+            .extend_from_slice(&(url.len() as u32).to_le_bytes());
+        self.bytes.extend_from_slice(url.as_bytes());
+        self.bytes.extend_from_slice(&fingerprint.to_le_bytes());
+        for value in vector {
+            self.bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    /// Finishes the checksum header and returns the encoded file.
+    pub fn finish(mut self) -> Result<Vec<u8>, String> {
+        let dimension = self.dimension.unwrap_or(0) as u32;
+        let count = u32::try_from(self.count).map_err(|_| "too many vectors")?;
+        self.bytes[8..12].copy_from_slice(&dimension.to_le_bytes());
+        self.bytes[12..16].copy_from_slice(&count.to_le_bytes());
+        let checksum = Sha256::digest(&self.bytes);
+        self.bytes.extend_from_slice(&checksum);
+        Ok(self.bytes)
+    }
+
+    /// Finishes the file and replaces the vectors of an index atomically.
+    pub fn save_atomic(self, index_dir: &Path) -> Result<(), String> {
+        let bytes = self.finish()?;
+        write_atomic(&index_dir.join(VECTORS_FILE), &bytes)
     }
 }
 
@@ -252,6 +451,11 @@ fn take<'a>(rest: &mut &'a [u8], length: usize) -> Result<&'a [u8], String> {
 fn take_u32(rest: &mut &[u8]) -> Result<u32, String> {
     let bytes = take(rest, 4)?;
     Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn take_u64(rest: &mut &[u8]) -> Result<u64, String> {
+    let bytes = take(rest, 8)?;
+    Ok(u64::from_le_bytes(bytes.try_into().expect("eight bytes")))
 }
 
 fn norm(vector: &[f32]) -> f64 {
@@ -273,8 +477,27 @@ fn normalized(vector: &[f32]) -> Option<Vec<f32>> {
     })
 }
 
-/// Dot product in independent lanes, which the compiler can vectorize.
+/// Dot product using runtime-dispatched SIMD with an 8-lane scalar fallback.
 fn dot(left: &[f32], right: &[f32]) -> f32 {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime check confirms AVX2 support; slices are read only within min len.
+            return unsafe { dot_avx2(left, right) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: runtime check confirms NEON support; slices are read only within min len.
+            return unsafe { dot_neon(left, right) };
+        }
+    }
+    dot_scalar(left, right)
+}
+
+/// Scalar 8-lane dot product preserving lane accumulation order.
+fn dot_scalar(left: &[f32], right: &[f32]) -> f32 {
     const LANES: usize = 8;
     let mut sums = [0.0_f32; LANES];
     let (left, left_tail) = left.as_chunks::<LANES>();
@@ -288,6 +511,73 @@ fn dot(left: &[f32], right: &[f32]) -> f32 {
     sums.iter().sum::<f32>() + tail
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_avx2(left: &[f32], right: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    const LANES: usize = 8;
+    let len = left.len().min(right.len());
+    let chunks = len / LANES;
+    // SAFETY: AVX2 is guaranteed by target_feature and pointer reads stay within `len`.
+    unsafe {
+        let mut acc = _mm256_setzero_ps();
+        let mut i = 0;
+        for _ in 0..chunks {
+            let a = _mm256_loadu_ps(left.as_ptr().add(i));
+            let b = _mm256_loadu_ps(right.as_ptr().add(i));
+            // Keep mul + add separate so rounding matches dot_scalar bit-for-bit.
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(a, b));
+            i += LANES;
+        }
+        let mut sums = [0.0_f32; LANES];
+        _mm256_storeu_ps(sums.as_mut_ptr(), acc);
+        let tail: f32 = left[i..len]
+            .iter()
+            .zip(&right[i..len])
+            .map(|(a, b)| a * b)
+            .sum();
+        sums.iter().sum::<f32>() + tail
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_neon(left: &[f32], right: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+
+    const LANES: usize = 8;
+    let len = left.len().min(right.len());
+    let chunks = len / LANES;
+    // SAFETY: NEON is guaranteed by target_feature and pointer reads stay within `len`.
+    unsafe {
+        let mut acc_lo = vdupq_n_f32(0.0);
+        let mut acc_hi = vdupq_n_f32(0.0);
+        let mut i = 0;
+        for _ in 0..chunks {
+            let a_lo = vld1q_f32(left.as_ptr().add(i));
+            let b_lo = vld1q_f32(right.as_ptr().add(i));
+            let a_hi = vld1q_f32(left.as_ptr().add(i + 4));
+            let b_hi = vld1q_f32(right.as_ptr().add(i + 4));
+            acc_lo = vaddq_f32(acc_lo, vmulq_f32(a_lo, b_lo));
+            acc_hi = vaddq_f32(acc_hi, vmulq_f32(a_hi, b_hi));
+            i += LANES;
+        }
+        let mut sums = [0.0_f32; LANES];
+        vst1q_f32(sums.as_mut_ptr(), acc_lo);
+        vst1q_f32(sums.as_mut_ptr().add(4), acc_hi);
+        let tail: f32 = left[i..len]
+            .iter()
+            .zip(&right[i..len])
+            .map(|(a, b)| a * b)
+            .sum();
+        sums.iter().sum::<f32>() + tail
+    }
+}
+
 /// Vectors loaded from a file with this modification time and size.
 pub(super) struct CachedVectors {
     modified: Option<SystemTime>,
@@ -296,6 +586,11 @@ pub(super) struct CachedVectors {
 }
 
 impl LocalIndex {
+    /// Returns whether a vector sidecar file exists for this index.
+    pub fn has_vectors(&self) -> bool {
+        open_regular(&self.path.join(VECTORS_FILE)).is_ok()
+    }
+
     /// The current vectors, reread only after the file was replaced.
     fn vectors(&self) -> Result<Option<Arc<VectorStore>>, String> {
         let mut cached = self.vectors.lock().map_err(|_| "vector cache poisoned")?;
@@ -327,6 +622,20 @@ impl LocalIndex {
             store: Arc::clone(&store),
         });
         Ok(Some(store))
+    }
+
+    fn document_input_fingerprint(&self, document: &tantivy::TantivyDocument) -> u64 {
+        let text = |field: Field| {
+            document
+                .get_first(field)
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+        };
+        input_fingerprint(&embedding_input(
+            text(self.fields.title),
+            text(self.fields.snippet),
+            text(self.fields.body),
+        ))
     }
 
     /// Rank pages by BM25 and, when available, by embedding similarity.
@@ -381,14 +690,39 @@ impl LocalIndex {
                 hits.push(hit);
             }
         }
-        for (rank, (url, similarity)) in store.search(query_vec, candidates).into_iter().enumerate()
-        {
-            let position = match positions.entry(url) {
+        // Only usable vectors take a rank, or stale ones would crowd them out.
+        let mut rank = 0;
+        for (url, similarity) in store.ranked(query_vec) {
+            if rank >= candidates {
+                break;
+            }
+            let mut validated_document = None;
+            match store.fingerprint(url) {
+                Some(Some(expected)) => {
+                    // A rebuilt vector file can lag behind a document update.
+                    let Some(document) = self.stored_document(url)? else {
+                        continue;
+                    };
+                    if self.document_input_fingerprint(&document) != expected {
+                        continue;
+                    }
+                    validated_document = Some(document);
+                }
+                Some(None) => {}
+                None => continue,
+            }
+            let position = match positions.entry(url.to_string()) {
                 Entry::Occupied(position) => *position.get(),
                 Entry::Vacant(position) => {
                     // Vectors can outlive the page they were made for.
-                    let Some(document) = self.stored_document(position.key())? else {
-                        continue;
+                    let document = match validated_document {
+                        Some(document) => document,
+                        None => {
+                            let Some(document) = self.stored_document(position.key())? else {
+                                continue;
+                            };
+                            document
+                        }
                     };
                     let index = hits.len();
                     hits.push(self.hit(&document, 0.0));
@@ -398,6 +732,7 @@ impl LocalIndex {
             };
             hits[position].score += contribution(alpha, rank);
             hits[position].semantic = Some(similarity);
+            rank += 1;
         }
         hits.retain(|hit| hit.score > 0.0);
         hits.sort_by(|left, right| right.score.total_cmp(&left.score));
@@ -465,6 +800,25 @@ mod tests {
     }
 
     #[test]
+    fn dot_simd_matches_scalar_across_lengths() {
+        for length in [0, 1, 7, 8, 9, 15, 16, 17, 127, 384, 768] {
+            let a: Vec<f32> = (0..length)
+                .map(|i| ((i % 13) as f32 - 6.0) * 0.25)
+                .collect();
+            let b: Vec<f32> = (0..length)
+                .map(|i| ((i % 17) as f32 - 8.0) * 0.125)
+                .collect();
+            let got = dot(&a, &b);
+            let want = dot_scalar(&a, &b);
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "len={length}: {got} != {want}"
+            );
+        }
+    }
+
+    #[test]
     fn unusable_vectors_are_rejected() {
         for vector in [vec![], vec![0.0, 0.0], vec![f32::NAN, 1.0]] {
             assert!(VectorStore::encode(&[("u".to_string(), vector)]).is_err());
@@ -475,5 +829,27 @@ mod tests {
         let mut duplicate = entries();
         duplicate[1].0 = duplicate[0].0.clone();
         assert!(VectorStore::encode(&duplicate).is_err());
+    }
+
+    #[test]
+    fn encoder_checks_incremental_budgets_before_mutating_entries() {
+        let url = "https://example.test/";
+        let vector = [1.0];
+        let entry = encoded_v2_entry_bytes(url, 1).unwrap() as usize;
+        let total = (HEADER_BYTES + CHECKSUM_BYTES + entry) as u64;
+        let mut encoder = VectorEncoder::new();
+        let error = encoder
+            .push_within_limit(url, 42, &vector, total - 1)
+            .unwrap_err();
+        assert!(error.contains("size limit"), "{error}");
+        assert_eq!(encoder.count, 0);
+        assert_eq!(encoder.bytes.len(), HEADER_BYTES);
+        encoder.push_within_limit(url, 42, &vector, total).unwrap();
+        let store = VectorStore::decode(&encoder.finish().unwrap()).unwrap();
+        assert_eq!((store.len(), store.fingerprint(url)), (1, Some(Some(42))));
+
+        let mut encoder = VectorEncoder::new();
+        encoder.count = MAX_VECTORS;
+        assert!(encoder.push(url, 42, &vector).is_err());
     }
 }

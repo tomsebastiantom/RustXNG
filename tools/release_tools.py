@@ -11,17 +11,37 @@ import subprocess
 import tomllib
 from pathlib import Path
 
-TAG = re.compile(r'v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\Z')
+TAG = re.compile(
+    r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-rc\.([1-9][0-9]*))?\Z',
+    re.ASCII,
+)
 
 
 def version(tag: str) -> str:
     if not TAG.fullmatch(tag) or len(tag) > 64:
-        raise ValueError('expected a stable vMAJOR.MINOR.PATCH tag')
+        raise ValueError('expected a vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N tag')
     return tag[1:]
 
 
+def is_prerelease(tag: str) -> bool:
+    return '-rc.' in version(tag)
+
+
+def requires_supply_chain_assets(tag: str) -> bool:
+    # Releases starting at v0.80.0 ship SBOM.cdx.json and aggregate SHA256SUMS.
+    return _core_version(tag) >= (0, 80, 0)
+
+
+def _core_version(tag: str) -> tuple[int, ...]:
+    return tuple(map(int, version(tag).split('-')[0].split('.')))
+
+
 def may_promote(tag: str, current: str) -> bool:
-    return tuple(map(int, version(tag).split('.'))) >= tuple(map(int, version(current).split('.')))
+    core_tag = _core_version(tag)
+    core_current = _core_version(current)
+    if is_prerelease(tag):
+        return False
+    return core_tag >= core_current
 
 
 def validate_version(root: Path, tag: str) -> None:
@@ -120,7 +140,7 @@ def ci_gate(runs: list[dict], sha: str, repository: str) -> bool:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['validate', 'notes', 'verify', 'manifest', 'ci-gate', 'binary', 'promote'])
+    parser.add_argument('command', choices=['validate', 'notes', 'verify', 'manifest', 'ci-gate', 'binary', 'promote', 'is-prerelease', 'requires-supply-chain'])
     parser.add_argument('--root', type=Path, default=Path('.'))
     parser.add_argument('--tag', required=True)
     parser.add_argument('--dist', type=Path, default=Path('dist'))
@@ -136,6 +156,10 @@ def main() -> None:
     version(args.tag)
     if args.command == 'promote':
         print('true' if may_promote(args.tag, args.current_tag) else 'false')
+    elif args.command == 'is-prerelease':
+        print('true' if is_prerelease(args.tag) else 'false')
+    elif args.command == 'requires-supply-chain':
+        print('true' if requires_supply_chain_assets(args.tag) else 'false')
     elif args.command == 'validate':
         validate_version(args.root, args.tag)
     elif args.command == 'binary':

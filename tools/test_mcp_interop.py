@@ -46,7 +46,7 @@ PROTOCOL_VERSION = "2025-06-18"
 SUPPORTED_PROTOCOL_VERSIONS = (PROTOCOL_VERSION, "2025-03-26")
 MCP_PATH = "/mcp"
 LOOPBACK = "127.0.0.1"
-TOOL_NAMES = ("search", "read_page", "scrape_page")
+TOOL_NAMES = ("search", "read_page", "scrape_page", "research")
 AUTH_TOKEN = "interop-token"
 STARTUP_TIMEOUT_SECONDS = 60.0
 REQUEST_TIMEOUT_SECONDS = 20.0
@@ -66,6 +66,19 @@ def binary_path() -> str | None:
     """The binary to test live, resolved before any directory changes."""
     given = os.environ.get("RUSTXNG_BIN", "").strip()
     return str(Path(given).resolve()) if given else None
+
+
+def crate_version() -> str:
+    """The package version from Cargo.toml, so the mock server never drifts.
+
+    Parsed with a regex rather than tomllib so the file also loads on the
+    oldest Python the test suite supports.
+    """
+    cargo = (Path(__file__).resolve().parent.parent / "Cargo.toml").read_text(encoding="utf-8")
+    match = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M)
+    if match is None:
+        raise AssertionError("no package version in Cargo.toml")
+    return match.group(1)
 
 
 # ---------------------------------------------------------------------------
@@ -265,6 +278,36 @@ def reference_tools() -> list[dict]:
             "inputSchema": text_object_schema({"url": STRING, "formats": STRING}, ["url"]),
             "outputSchema": text_object_schema({"url": STRING, "markdown": STRING}, ["url"]),
         },
+        {
+            "name": "research",
+            "description": "Research a question in one call: plan several searches, read the best pages and return deduplicated sources with their text, best first.",
+            "annotations": {"readOnlyHint": True, "openWorldHint": True},
+            "inputSchema": text_object_schema(
+                {
+                    "query": {"type": "string", "description": "The question to research."},
+                    "depth": {"type": "integer", "minimum": 1, "maximum": 3},
+                    "max_queries": {"type": "integer", "minimum": 1, "maximum": 10},
+                    "max_sources": {"type": "integer", "minimum": 1, "maximum": 20},
+                    "max_tokens": {"type": "integer", "minimum": 0, "maximum": 64000},
+                    "tokenizer": STRING,
+                },
+                ["query"],
+            ),
+            "outputSchema": text_object_schema(
+                {
+                    "question": STRING,
+                    "queries": {"type": "array", "items": STRING},
+                    "sources": {"type": "array", "items": {"type": "object"}},
+                    "report": {"type": ["string", "null"]},
+                    "llm_used": {"type": "boolean"},
+                    "status": {"type": "string", "enum": ["complete", "partial", "cancelled"]},
+                    "truncated": {"type": "boolean"},
+                    "stop_reason": {"type": ["string", "null"]},
+                    "budget_usage": {"type": "object"},
+                },
+                ["question", "queries", "sources", "llm_used", "status", "truncated", "budget_usage"],
+            ),
+        },
     ]
 
 
@@ -313,7 +356,7 @@ class ReferenceMcpServer:
         return {
             "protocolVersion": version,
             "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": "rustxng", "version": "0.70.0"},
+            "serverInfo": {"name": "rustxng", "version": crate_version()},
         }
 
     def handle_tools_list(self, _params: dict) -> dict:
@@ -333,6 +376,33 @@ class ReferenceMcpServer:
             structured = {"query": arguments["query"], "results": results, "note": "untrusted"}
         elif name == "read_page":
             structured = {"url": arguments["url"], "offset": 0, "text": "page text"}
+        elif name == "research":
+            structured = {
+                "question": arguments["query"],
+                "queries": [arguments["query"]],
+                "sources": [
+                    {
+                        "url": "https://example.org/",
+                        "title": "Example",
+                        "content": "page text",
+                        "query": arguments["query"],
+                        "source_id": "s1",
+                        "stage": 1,
+                    }
+                ],
+                "report": None,
+                "llm_used": False,
+                "status": "complete",
+                "truncated": False,
+                "budget_usage": {
+                    "elapsed_ms": 1,
+                    "requests_used": 1,
+                    "max_requests": 60,
+                    "tokens_used": 10,
+                    "max_tokens": 16000,
+                    "budget_exhausted": False,
+                },
+            }
         else:
             structured = {"url": arguments["url"], "markdown": "# page"}
         return {
@@ -939,7 +1009,8 @@ class CapabilityNegotiationTests(unittest.TestCase):
         self.assertIn(result["protocolVersion"], SUPPORTED_PROTOCOL_VERSIONS)
         self.assertIn("tools", result["capabilities"])
         self.assertEqual(result["serverInfo"]["name"], "rustxng")
-        self.assertIsInstance(result["serverInfo"]["version"], str)
+        # The advertised version is the crate version, never a stale literal.
+        self.assertEqual(result["serverInfo"]["version"], crate_version())
 
     def test_an_unknown_proposed_version_still_gets_a_supported_one(self) -> None:
         message = initialize_request()
@@ -1015,6 +1086,22 @@ class ToolCallErrorTests(unittest.TestCase):
         self.assertEqual(result["structuredContent"]["query"], "rust")
         self.assertTrue(result["structuredContent"]["results"])
         self.assertEqual(result["content"][0]["type"], "text")
+
+    def test_a_research_call_returns_the_report_shape(self) -> None:
+        reply = self.call({"name": "research", "arguments": {"query": "rust ownership", "depth": 2}})
+        result = reply["result"]
+        self.assertFalse(result["isError"])
+        structured = result["structuredContent"]
+        self.assertEqual(structured["question"], "rust ownership")
+        self.assertEqual(structured["queries"], ["rust ownership"])
+        self.assertEqual(structured["status"], "complete")
+        self.assertEqual(structured["sources"][0]["source_id"], "s1")
+        self.assertIn("budget_usage", structured)
+        self.assertEqual(result["content"][0]["type"], "text")
+
+    def test_a_research_call_without_the_query_is_invalid_params(self) -> None:
+        reply = self.call({"name": "research", "arguments": {"depth": 2}})
+        self.assertEqual(reply["error"]["code"], INVALID_PARAMS)
 
 
 # ---------------------------------------------------------------------------

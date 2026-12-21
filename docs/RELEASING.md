@@ -45,11 +45,45 @@ macOS IntelはARM64 runnerでクロスビルドするため、形式の確認ま
 Linux GNUの最低glibcはx86_64がUbuntu 22.04相当、ARM64がUbuntu 24.04相当です。
 
 全バイナリ、SHA-256、LICENSE、NOTICEがそろうまで公開しません。実際のアップロード後にもダウンロードしてチェックサムを確認します。
-コミットとファイルのハッシュを記載した`release-manifest.json`を付けます。ワークフローのコミットとビルド対象が一致する場合はGitHubのビルド証明も付けます。新しいワークフローで古いソースを復旧する場合、別コミットの証明を付けて誤認させません。
+コミットとファイルのハッシュを記載した`release-manifest.json`を付けます。
+GitHubのビルド証明（provenance attestation）は、ドライランや公開済みリリースの再実行を含むすべての実行で、条件なしに`dist/*`へ付けます。
+証明に記録されるのはワークフローを実行したコミットです。`source_ref`で古いソースを復旧した場合はビルド対象と一致しないため、ビルド対象は`release-manifest.json`で確認します。
+コンテナイメージのSBOMとビルド証明は、ドライラン以外の実行で付けます。
 
 コンテナは2つのネイティブrunnerでビルドして起動を確認し、その後にステージング参照をpushします。
 両方が成功してからバージョン付きのマニフェストを作成します。GitHubのリリース公開後に、検証したdigestを`latest`とMINORの参照へ反映します。
 GitHubとGHCRをまたぐ完全な原子操作ではないため、途中失敗時は下記の再実行で整合させます。公開前の失敗ではGitHubのリリースは下書きに留まります。
+
+## リリース候補（`-rc.N`）
+
+`vMAJOR.MINOR.PATCH-rc.N`（Nは1以上）のタグはプレリリースとして扱います。
+
+- GitHubではPre-releaseとして公開し、Latestにはしません。
+- GHCRにはバージョンのタグ（例: `:1.0.0-rc.1`）だけを作ります。`latest`とMINORの参照は変えません。
+- crates.ioには、`CARGO_REGISTRY_TOKEN`があればプレリリース版として公開します。
+
+Release PleaseはRCを作らないため、手動で準備します。
+
+1. `Cargo.toml`と`Cargo.lock`の版を`1.0.0-rc.1`にし、`CHANGELOG.md`に`## [1.0.0-rc.1]`の節と本文を追加して、PRでmainへ入れます。
+2. mainのそのコミットのpush CIが成功したことを確認します。
+3. 必要なら、タグを作る前にドライランします（`source_ref`にはそのコミットを指定）。
+
+   ```bash
+   gh workflow run release.yml -f tag=v1.0.0-rc.1 -f source_ref=<commit> -f dry_run=true
+   ```
+
+4. タグをpushすると`release`が起動し、公開まで進みます。
+
+   ```bash
+   git tag v1.0.0-rc.1 <commit>
+   git push origin v1.0.0-rc.1
+   ```
+
+失敗した場合の再実行は、次のように手動で起動します。
+
+```bash
+gh workflow run release.yml -f tag=v1.0.0-rc.1 -f dry_run=false
+```
 
 ## 再実行とドライラン
 

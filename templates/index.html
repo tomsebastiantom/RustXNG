@@ -1,28 +1,37 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en"{% if theme != "" %} data-theme="{{ theme }}"{% endif %}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ instance_name }}</title>
+{% include "theme.html" %}
+{% if theme != "" %}<script>document.documentElement.dataset.theme = "{{ theme }}";</script>{% endif %}
 <link rel="stylesheet" href="/static/style.css">
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="search" type="application/opensearchdescription+xml" href="/opensearch.xml" title="{{ instance_name }}">
 </head>
-<body>
-<header>
-  <h1><a href="/">{{ instance_name }}</a></h1>
-  <nav>
+<body class="home">
+<header class="site-header">
+  <nav aria-label="Primary">
     <a href="/preferences">Preferences</a>
     <a href="/about">About</a>
     <a href="/stats">Stats</a>
   </nav>
 </header>
-{% if has_error %}<section class="answer"><p>{{ error }}</p></section>{% endif %}
-{% include "search_form.html" %}
-{% include "autocomplete.html" %}
-<p class="result-meta">{{ engine_count }} engines available. Type <code>!</code> for a shortcut list, <code>!!</code> to search another service, <code>:</code> for a language.</p>
+<main class="home-main">
+  <div class="home-brand">
+    <a href="/" aria-label="{{ instance_name }}">
+      <img class="brand-logo brand-logo-light" src="/static/logo-wordmark.png" alt="{{ instance_name }}">
+      <img class="brand-logo brand-logo-dark" src="/static/logo-wordmark-light.png" alt="{{ instance_name }}">
+    </a>
+  </div>
+  {% if has_error %}<section class="answer error-banner"><p>{{ error }}</p></section>{% endif %}
+  {% include "search_form.html" %}
+  {% include "autocomplete.html" %}
+  <p class="home-hint">{{ engine_count }} engines &middot; <code>!</code> shortcut &middot; <code>!!</code> redirect &middot; <code>:</code> language</p>
+</main>
 <footer>
-  <p>{{ instance_name }} {{ version }} — AGPL-3.0-or-later, a Rust rewrite of <a href="https://github.com/searxng/searxng">SearXNG</a>.</p>
+  <p>{{ instance_name }} {{ version }} &middot; AGPL-3.0-or-later &middot; based on <a href="https://github.com/searxng/searxng">SearXNG</a></p>
 </footer>
 </body>
 </html>

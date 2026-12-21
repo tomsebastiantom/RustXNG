@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::stream::{FuturesUnordered, StreamExt};
-use scraper::Html;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use url::Url;
@@ -148,6 +147,9 @@ struct PageRead {
     canonical: Option<String>,
     published: Option<String>,
     modified: Option<String>,
+    /// When the reader fetched or last revalidated the page; `None` when the
+    /// serving path does not report it.
+    fetched_at: Option<String>,
     records: Vec<serde_json::Value>,
     links: Vec<String>,
 }
@@ -455,7 +457,10 @@ impl<'a> Run<'a> {
         candidate.records = page.records;
         candidate.links = page.links;
         candidate.fetched = true;
-        candidate.retrieved_at = now_rfc3339();
+        // Keep the reader's own fetch/revalidation time: a page served from
+        // cache was not fetched now, and reporting it as such would lie about
+        // how fresh its text is.
+        candidate.retrieved_at = page.fetched_at.unwrap_or_else(now_rfc3339);
         self.emit(source_event(&self.candidates[target])).await;
     }
 
@@ -689,13 +694,32 @@ impl<'a> Run<'a> {
                 None => {}
             }
         }
+        // Web excerpts are untrusted data; an LLM report derived from them is
+        // untrusted twice over. Readers (human or agent) must know which they
+        // are looking at before trusting a claim.
+        let llm_used = planned_with_llm || report.is_some();
+        let (content_trust, note) = if report.is_some() {
+            (
+                Some(crate::research::CONTENT_TRUST_DERIVED.to_string()),
+                Some(crate::research::UNTRUSTED_CONTENT_NOTE.to_string()),
+            )
+        } else if !sources.is_empty() || !records.is_empty() {
+            (
+                Some(crate::research::CONTENT_TRUST_UNTRUSTED.to_string()),
+                Some(crate::research::UNTRUSTED_CONTENT_NOTE.to_string()),
+            )
+        } else {
+            (None, None)
+        };
 
         let full = ResearchReport {
-            llm_used: planned_with_llm || report.is_some(),
+            llm_used,
             question,
             queries: self.queries,
             sources,
             report,
+            content_trust,
+            note,
             depth: self.options.depth,
             stages_completed,
             extracted_records: records,
@@ -845,6 +869,9 @@ async fn read_page(
         let page = reader.read(url, max_chars).await?;
         return Ok(PageRead {
             text: page.text.to_string(),
+            // A cached page keeps the moment the reader actually fetched or
+            // revalidated it, not the moment research happened to read it.
+            fetched_at: page.fetched_at,
             ..PageRead::default()
         });
     }
@@ -853,18 +880,10 @@ async fn read_page(
     let mut refreshed = false;
     loop {
         let conditional = ConditionalHeaders::NONE;
-        let (served, final_url, _) = match boundary {
-            Some(origin) => {
-                reader
-                    .served_resolved_same_origin(&url, origin, &language, &conditional)
-                    .await?
-            }
-            None => {
-                reader
-                    .served_resolved(&url, &language, &conditional)
-                    .await?
-            }
-        };
+        let (served, final_url, _, fetched_at) = reader
+            .served_resolved_with_origin(&url, boundary, &language, &conditional)
+            .await?;
+        let fetched_at = Some(crate::evidence::normalize_timestamp(&fetched_at));
         let (body, x_robots_tag, last_modified) = match served {
             ServedBody::Markup {
                 body,
@@ -881,6 +900,7 @@ async fn read_page(
                     url: Some(final_url),
                     text: crate::fetch::pdf::extract(bytes, max_chars).await?,
                     modified: last_modified,
+                    fetched_at,
                     ..PageRead::default()
                 });
             }
@@ -894,10 +914,11 @@ async fn read_page(
                 final_url,
                 x_robots_tag.as_deref(),
                 last_modified,
+                fetched_at,
                 max_chars,
             )
         })
-        .await;
+        .await?;
         // Like /scrape, follow one `<meta http-equiv=refresh>` hop.
         if let Some(target) = refresh
             && !refreshed
@@ -921,9 +942,10 @@ fn dissect(
     url: String,
     x_robots_tag: Option<&str>,
     last_modified: Option<String>,
+    fetched_at: Option<String>,
     max_chars: usize,
-) -> (PageRead, Option<String>) {
-    let document = Html::parse_document(body);
+) -> Result<(PageRead, Option<String>), String> {
+    let document = crate::content::parse_html(body)?;
     let base = crate::content::document_base(&document, &url);
     let mut directives = crate::crawl::meta_directives(&document, crate::crawl::WEB_AGENT);
     if let Some(value) = x_robots_tag {
@@ -955,16 +977,258 @@ fn dissect(
         canonical: crate::content::canonical_url(&document, base.as_ref()),
         published: crate::content::page_published(&document),
         modified: crate::content::page_modified(&document).or(last_modified),
+        fetched_at,
         records,
         links,
         url: Some(url),
     };
-    (page, refresh)
+    Ok((page, refresh))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An LLM at `base_url`, which also backs the one engine: an engine-free
+    /// instance never calls its LLM.
+    fn llm_settings(base_url: String) -> crate::settings::Settings {
+        use crate::settings::{EngineConfig, Settings};
+
+        let mut settings = Settings::defaults();
+        let mut engine = EngineConfig::new("mwmbl", "mwmbl", "mwm", &["general"]);
+        engine.base_url = Some(base_url.clone());
+        settings.engines = vec![engine];
+        settings.search.local_index_path.clear();
+        settings.search.wikipedia_index_path.clear();
+        settings.research.enabled = true;
+        settings.research.base_url = base_url;
+        settings.research.api_key = "test-key".into();
+        settings
+    }
+
+    fn options(settings: &crate::settings::Settings, question: &str) -> ResearchOptions {
+        ResearchOptions {
+            question: question.to_string(),
+            queries: None,
+            max_queries: 3,
+            max_sources: 5,
+            depth: 1,
+            timeout: Duration::from_secs(settings.research.deadline.max(1)),
+            max_requests: crate::research::MAX_REQUESTS,
+            tokenizer: crate::mcp::PayloadTokenizer::Cl100kBase,
+            max_tokens: None,
+            include_evidence: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_plans_fall_back_to_the_original_question() {
+        use axum::{Json, Router, routing::post};
+
+        for reply in [
+            "[rust async, tokio runtime]",
+            "just some prose",
+            "[]",
+            r#"["", "  "]"#,
+        ] {
+            let app = Router::new().route(
+                "/chat/completions",
+                post(move || async move {
+                    Json(serde_json::json!({
+                        "choices": [{"message": {"content": reply}}]
+                    }))
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let settings = llm_settings(base_url);
+            let searcher = Searcher::new(settings.clone()).unwrap();
+
+            let report = execute(
+                &searcher,
+                &options(&settings, "Rust ownership"),
+                CancelToken::never(),
+                EventSink::none(),
+            )
+            .await;
+            server.abort();
+
+            assert_eq!(
+                report.queries,
+                [
+                    "Rust ownership",
+                    "Rust ownership overview",
+                    "Rust ownership best practices"
+                ],
+                "{reply}"
+            );
+            assert_eq!(report.report.as_deref(), Some(reply));
+            assert!(report.llm_used);
+            assert_eq!(
+                report.content_trust.as_deref(),
+                Some(crate::research::CONTENT_TRUST_DERIVED)
+            );
+            assert!(report.note.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn planning_without_synthesis_leaves_excerpts_untrusted() {
+        use axum::{
+            Json, Router,
+            http::StatusCode,
+            response::IntoResponse,
+            routing::{get, post},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let source_url = format!("http://example.test:{}/article", address.port());
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(move || {
+                    let call = calls.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        if call == 0 {
+                            Json(serde_json::json!({
+                                "choices": [{"message": {"content": "[\"Rust ownership guide\"]"}}]
+                            }))
+                            .into_response()
+                        } else {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({})),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/search/",
+                get(move || {
+                    let source_url = source_url.clone();
+                    async move {
+                        Json(serde_json::json!([{
+                            "url": source_url,
+                            "title": [{"value": "Rust ownership"}],
+                            "extract": [{"value": "Rust tracks who owns each value."}]
+                        }]))
+                    }
+                }),
+            )
+            .route(
+                "/article",
+                get(|| async { "Rust tracks who owns each value." }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let settings = llm_settings(format!("http://{address}"));
+        let mut searcher = Searcher::new(settings.clone()).unwrap();
+        searcher.page_reader =
+            PageReader::new(&settings.outgoing, &[("example.test".into(), address)]).unwrap();
+
+        let report = execute(
+            &searcher,
+            &options(&settings, "Rust ownership"),
+            CancelToken::never(),
+            EventSink::none(),
+        )
+        .await;
+        server.abort();
+        assert_eq!(report.queries, ["Rust ownership guide"]);
+        assert!(!report.sources.is_empty());
+        assert!(report.llm_used);
+        assert!(report.report.is_none());
+        assert_eq!(
+            report.content_trust.as_deref(),
+            Some(crate::research::CONTENT_TRUST_UNTRUSTED)
+        );
+    }
+
+    #[tokio::test]
+    async fn structured_html_and_pdf_reads_preserve_cached_timestamps() {
+        use crate::fetch::{PageCache, ServedPage, ServedPageBody};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, axum::Router::new()).await.unwrap();
+        });
+        let reader = PageReader::new(
+            &crate::settings::Outgoing::default(),
+            &[("example.test".into(), address)],
+        )
+        .unwrap();
+        let fetched_at = "2025-01-02T03:04:05Z";
+        for (body, media_type) in [
+            (
+                ServedPageBody::Text("<article><p>This is a cached excerpt.</p></article>".into()),
+                "text/html",
+            ),
+            (
+                ServedPageBody::Pdf(include_bytes!("../../tests/fixtures/japanese.pdf").to_vec()),
+                "application/pdf",
+            ),
+        ] {
+            let url = format!("http://example.test:{}/{media_type}", address.port());
+            let key = PageCache::key(&Url::parse(&url).unwrap(), None);
+            reader.page_cache().insert(
+                &key,
+                ServedPage {
+                    body,
+                    etag: None,
+                    last_modified: None,
+                    media_type: media_type.into(),
+                    final_url: url.clone(),
+                    fetched_at: fetched_at.into(),
+                    x_robots_tag: None,
+                    link_header: None,
+                    redirect_hops: 0,
+                },
+            );
+
+            let page = read_page(&reader, &url, None, true, 500).await.unwrap();
+            assert!(!page.text.is_empty());
+            assert_eq!(page.fetched_at.as_deref(), Some(fetched_at), "{media_type}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_llm_calls_do_not_count_as_used() {
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(|| async {
+                (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({"error": {"message": "failed"}})),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let settings = llm_settings(base_url);
+        let searcher = Searcher::new(settings.clone()).unwrap();
+        let mut run_options = options(&settings, "Rust");
+        run_options.max_queries = 2;
+        let report = execute(
+            &searcher,
+            &run_options,
+            CancelToken::never(),
+            EventSink::none(),
+        )
+        .await;
+        server.abort();
+        assert!(!report.llm_used);
+        assert!(report.report.is_none());
+        // Two searches plus the failed planning and synthesis calls.
+        assert_eq!(report.budget_usage.requests_used, 4);
+    }
 
     #[tokio::test]
     async fn finalization_wait_respects_the_whole_run_deadline() {
@@ -1040,7 +1304,9 @@ mod tests {
                 "<html><head>{head}</head><body><main><p>Text</p>\
                  <a href='/next'>next</a></main></body></html>"
             );
-            dissect(&body, "https://a.test/".into(), None, None, 100).0
+            dissect(&body, "https://a.test/".into(), None, None, None, 100)
+                .unwrap()
+                .0
         };
         assert_eq!(page("").links, ["https://a.test/next"]);
         let nofollow = page("<meta name='robots' content='nofollow'>");

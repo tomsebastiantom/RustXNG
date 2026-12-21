@@ -1,0 +1,152 @@
+{
+  "version": 1,
+  "note": "Extraction Retention & Noise Ratio fixture (ROADMAP 8.2). Pages marked source=shared reuse the offline corpus in tests/fixtures/extraction (must_contain/must_not_contain copied here so the harness is self-contained). The harness scrapes each page from the loopback replay server and checks retention of essential text and leakage of noise markers.",
+  "pages": [
+    {
+      "id": "docs-page",
+      "file": "docs-page.html",
+      "source": "tests/fixtures/extraction",
+      "lang": "en",
+      "essential": [
+        "Table 1: Flags",
+        "| Flag | Meaning |",
+        "| --- | --- |",
+        "| --dry-run | Report the plan without writing |",
+        "The index writer commits at the end of the run.",
+        "cargo run --release --example local_quality",
+        "left untouched only after a successful run [1]."
+      ],
+      "noise": [
+        "Documentation",
+        "Copyright 2026 Example"
+      ]
+    },
+    {
+      "id": "news-page",
+      "file": "news-page.html",
+      "source": "tests/fixtures/extraction",
+      "lang": "en",
+      "essential": [
+        "The release notes list the new lints",
+        "By A. Writer",
+        "Related: earlier release notes."
+      ],
+      "noise": [
+        "Subscribe to our newsletter!",
+        "About · Contact",
+        "Example News"
+      ]
+    },
+    {
+      "id": "ja-docs",
+      "file": "ja-docs.html",
+      "source": "tests/fixtures/extraction",
+      "lang": "ja",
+      "essential": [
+        "| 項目 | 既定値 |",
+        "| workers | 8 |",
+        "同時に取得するページ数です。",
+        "rustxng-index crawl --seed https://docs.python.org/3/"
+      ],
+      "noise": [
+        "ホーム",
+        "© 2026 Example"
+      ]
+    },
+    {
+      "id": "ja-tech-blog",
+      "file": "ja-tech-blog.html",
+      "source": "tests/fixtures/extraction",
+      "lang": "ja",
+      "essential": [
+        "同時取得数を絞る理由",
+        "同時に動くワーカー数を絞ると、待ち時間の合計はむしろ短くなることが多い。",
+        "  fetch: 8",
+        "  index: 2",
+        "補足: 上限に達したワーカーは新しい要求を取らずに待機します。",
+        "中央値が悪化していなければ"
+      ],
+      "noise": [
+        "ホーム",
+        "過去の記事",
+        "© 2026 実装ノート"
+      ]
+    },
+    {
+      "id": "ko-manual",
+      "file": "ko-manual.html",
+      "source": "tests/fixtures/extraction",
+      "lang": "ko",
+      "essential": [
+        "설치 안내",
+        "러스트 컴파일러 1.80 이상",
+        "cargo build --release",
+        "target/release/toolkit --version",
+        "| 오류 | 원인 | 해결 |",
+        "| 권한 거부 | 캐시 디렉터리 소유자 불일치 | 캐시를 지우고 다시 빌드한다 |",
+        "표에 없는 오류는"
+      ],
+      "noise": [
+        "시작하기",
+        "© 2026 예제 도구"
+      ]
+    },
+    {
+      "id": "nav-heavy",
+      "file": "nav-heavy.html",
+      "source": "tests/fixtures/extraction",
+      "lang": "en",
+      "essential": [
+        "Search operators reference",
+        "The query language accepts three operators.",
+        "| site: | site:example.org leases | Restrict the result to one host |",
+        "An operator only applies to the term that follows it"
+      ],
+      "noise": [
+        "Mega menu",
+        "Pagination",
+        "Breadcrumb",
+        "Products",
+        "Privacy",
+        "Community"
+      ]
+    },
+    {
+      "id": "ads-cookie-banner",
+      "file": "ads-cookie-banner.html",
+      "source": "tests/fixtures/extraction",
+      "lang": "en",
+      "essential": [
+        "Why the lease expires",
+        "A lease that never expires is not a lease, it is a lock.",
+        "The queue therefore needs one operation, renew"
+      ],
+      "noise": [
+        "We use cookies to measure traffic",
+        "Advertisement — buy widget parts at WidgetCo",
+        "Advertisement — managed queues for teams",
+        "Subscribe to our newsletter for weekly notes on queueing.",
+        "Sponsored by WidgetCo: managed queues for small teams",
+        "Manage cookie settings",
+        "© 2026 Example Journal"
+      ]
+    },
+    {
+      "id": "wikipedia-style",
+      "file": "wikipedia-style.html",
+      "source": "tests/fixtures/extraction",
+      "lang": "en",
+      "essential": [
+        "| Type | Distributed work queue |",
+        "| First described | 2019 |",
+        "A shard queue distributes units of work to workers",
+        "Claim protocols for crawlers"
+      ],
+      "noise": [
+        "Privacy policy",
+        "Disclaimers",
+        "Article\nHistory\nDesign\nReferences"
+      ]
+    }
+  ]
+}

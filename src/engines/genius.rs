@@ -166,10 +166,6 @@ fn parse_album(hit: &serde_json::Value) -> Option<EngineItem> {
     )
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

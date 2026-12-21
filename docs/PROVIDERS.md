@@ -51,7 +51,7 @@ Hacker NewsとEurope PMCも台帳に記録しました。
 第三者の抄録・本文の権利は別に残ることを記録しています。
 
 CIの`python tools/check_provider_policy.py`はStandardを検査します。Cleanは検索時に外部プロバイダーを呼ばないローカル索引専用構成です。Fullは未確認・制限付きの検索元を含むため、Standardと同じ許諾確認済み構成としては扱いません。
-**有効34件すべてに、対象の取得先と用途を限定した確認記録があります。** 未確認・制限対象は既定無効です。
+**有効38件すべてに、対象の取得先と用途を限定した確認記録があります。** 未確認・制限対象は既定無効です。
 一般的なMediaWiki/JSONアダプターの確認を別サイトに流用できません。設定の取得先、最低間隔、
 アダプターのソースハッシュを照合し、変更時は一次資料と実装の再確認を必要とします。
 [確認待ち一覧](provider-review-pending.json)は無効な検索元の作業一覧で、例外許可ではありません。
@@ -144,8 +144,11 @@ Hacker News（Algolia）と Europe PMC も、自動利用についての規定�
 
 ## 全設定エントリの台帳
 
-[機械可読CSV](providers.csv)は同梱設定の全273エントリ（設定上有効35、無効238）を列挙します。[一次資料の確認記録](provider-policy.json)から、
-接続方式・規約URL・確認日・判断を載せます。**273件中148件は `unreviewed` のまま**で、すべて既定無効です。その他の無効な検索元には制限・登録条件などの確認記録があります。有効35件の条件付き確認と、無効な検索元の調査記録は区別します。
+[機械可読CSV](providers.csv)は同梱設定の全180エントリ（設定上有効38、無効142）を列挙します。[一次資料の確認記録](provider-policy.json)から、
+接続方式・規約URL・確認日・判断を載せます。**180件中53件は `unreviewed` のまま**で、すべて既定無効です。その他の無効な検索元には制限・登録条件などの確認記録があります。有効38件の条件付き確認と、無効な検索元の調査記録は区別します。
+
+自動取得を拒否する、検索に失敗し続ける、設定されたXPathを解釈できない、または未確認のまま放置されていた既定無効エントリと専用アダプター（57モジュール・75エントリ）を同梱設定から削除しました。
+
 現在の`clean`は事前に構築したローカル索引だけを検索するため、以前の公開API許可リストは使用しません。クロール済みコンテンツやWikipediaダンプの再利用条件は引き続き適用されます。外部APIが公開されていることと、RustXNGでの自動取得・保存・再配布の許可は別です。無効な検索元を含めた全件の監査が済んだわけではありません。
 
 `enabled_in_config` は `Settings::enabled_engines` と同じ設定上の条件です。初期化成功・認証の充足・
@@ -179,3 +182,17 @@ CAPTCHA・アクセス拒否による休止は固定期間（1日〜15日）を�
 1時間 → 6時間 → 24時間 → 7日（上限）と延び、成功した検索でリセットされます。
 休止中のエンジンは結果ページと JSON の `suspended_engines` に理由と残り秒数を表示します。
 接続先や利用条件は変更していません。
+
+## Optional Context.dev engine
+
+`context_dev` is disabled in the shipped profiles. To enable it explicitly, set
+`CONTEXT_DEV_API_KEY` (or the engine's `api_key`) and `disabled = false` in its
+`[[engines]]` entry. Calls use account credits; consult your Context account's
+current limits. `results_per_page` defaults to 10 and accepts 1–100.
+
+The engine uses the authenticated [web search API](https://docs.context.dev/api-reference/web-scraping/search.md)
+with query-relevant Highlights as result snippets, falling back to descriptions
+when Highlights are absent. Pagination, language, safe-search, and time-range
+filters are not advertised. This optional adapter does not enable Context in
+Standard, Clean, or Full by default. API access does not grant rights to
+third-party source content; operators remain responsible for their use.

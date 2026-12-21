@@ -21,9 +21,6 @@ pub const AUTOCOMPLETE_LIMIT: usize = 10;
 pub struct ExternalBang {
     /// The bang itself, without the leading `!!`.
     pub bang: &'static str,
-    /// Human readable service name (upstream keeps this out of the trie, we use
-    /// the bang itself).
-    pub name: &'static str,
     /// URL template: `{query}` is replaced by the URL encoded query.
     pub url: &'static str,
     /// Ordering hint from upstream, lower is better.
@@ -54,7 +51,6 @@ fn table() -> &'static Table {
                 .unwrap_or(0);
             let entry = ExternalBang {
                 bang: Box::leak(bang.to_string().into_boxed_str()),
-                name: Box::leak(bang.to_string().into_boxed_str()),
                 url: Box::leak(url.to_string().into_boxed_str()),
                 rank,
             };
@@ -63,11 +59,6 @@ fn table() -> &'static Table {
         }
         Table { by_bang, bangs }
     })
-}
-
-/// Number of bundled external bangs.
-pub fn len() -> usize {
-    table().bangs.len()
 }
 
 /// Look up an external bang by name (case insensitive).
@@ -132,10 +123,13 @@ mod tests {
 
     #[test]
     fn filtered_upstream_table_is_bundled() {
+        let count = BANGS_TSV
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .count();
         assert!(
-            len() > 12_000,
-            "expected the upstream table, got {} entries",
-            len()
+            count > 12_000,
+            "expected the upstream table, got {count} entries"
         );
         assert_eq!(lookup("w").map(|entry| entry.bang), Some("w"));
         assert_eq!(lookup("ddg").map(|entry| entry.bang), Some("ddg"));

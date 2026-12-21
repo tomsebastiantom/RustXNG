@@ -6,9 +6,9 @@ use scraper::{ElementRef, Html, Selector};
 use super::{EngineError, EngineItem};
 use crate::results::{Priority, SearchResult, Template};
 
-/// Parse a document.
+/// Parse a document; one nested too deeply to parse safely reads as empty.
 pub fn parse_html(body: &str) -> Html {
-    Html::parse_document(body)
+    crate::content::parse_html(body).unwrap_or_else(|_| Html::parse_document(""))
 }
 
 /// Compile a CSS selector, mapping a bad selector to an engine error.
@@ -48,9 +48,45 @@ pub fn clean(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Elements result pages wrap the matched query terms in, in the middle of a
+/// word or right before punctuation.
+const HIGHLIGHT: &[&str] = &["b", "em", "mark", "strong"];
+
 /// The text of `root` itself.
+///
+/// Text separated by an element is joined with a space, so adjacent cells and
+/// labels stay apart. A [`HIGHLIGHT`] element is not such a boundary: the text
+/// around it reads as written (`<b>Rust</b>'s` is `Rust's`, not `Rust 's`).
 pub fn text(root: ElementRef<'_>) -> String {
-    clean(&root.text().collect::<Vec<_>>().join(" "))
+    let mut out = String::new();
+    // Something other than a highlight began or ended since the last text.
+    let mut boundary = false;
+    // `None` is the end of such a node.
+    let mut stack = vec![Some(*root)];
+    while let Some(step) = stack.pop() {
+        let Some(node) = step else {
+            boundary = true;
+            continue;
+        };
+        if let Some(text) = node.value().as_text() {
+            if boundary && !out.is_empty() {
+                out.push(' ');
+            }
+            boundary = false;
+            out.push_str(text);
+            continue;
+        }
+        let highlight = node
+            .value()
+            .as_element()
+            .is_some_and(|element| HIGHLIGHT.contains(&element.name()));
+        if !highlight {
+            boundary = true;
+            stack.push(None);
+        }
+        stack.extend(node.children().rev().map(Some));
+    }
+    clean(&out)
 }
 
 /// The text of the first child matching `css`.
@@ -174,8 +210,8 @@ pub fn decode_entities(value: &str) -> String {
             (">", 4)
         } else if tail.starts_with("&quot;") {
             ("\"", 6)
-        } else if tail.starts_with("&#39;") || tail.starts_with("&apos;") {
-            ("'", 5)
+        } else if tail.starts_with("&apos;") {
+            ("'", 6)
         } else if tail.starts_with("&nbsp;") {
             (" ", 6)
         } else {
@@ -640,7 +676,7 @@ pub fn parse_rss(xml: &str) -> Result<Vec<RssItem>, EngineError> {
 /// by `quick-xml`. Any other name (`&nbsp;`, `&hellip;`, ...) falls back to
 /// `decode_entities`, which decodes the HTML entities it knows and keeps the
 /// rest literal.
-fn resolve_reference(reference: &quick_xml::events::BytesRef<'_>) -> String {
+pub(crate) fn resolve_reference(reference: &quick_xml::events::BytesRef<'_>) -> String {
     if let Ok(Some(character)) = reference.resolve_char_ref() {
         return character.to_string();
     }
@@ -661,6 +697,33 @@ pub fn unwrap_url_parameter(link: &str) -> String {
         Ok(decoded) => decoded.to_string(),
         Err(_) => link.to_string(),
     }
+}
+
+/// Case-sensitive `http://` / `https://` prefix check, as upstream engines do.
+pub fn is_http_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+/// Upstream's `humanize_bytes` (base 1024, two decimals).
+pub fn humanize_bytes(mut size: f64) -> String {
+    const SUFFIX: [&str; 5] = ["B ", "KB", "MB", "GB", "TB"];
+    let mut position = 0usize;
+    while size > 1024.0 && position < SUFFIX.len() - 1 {
+        position += 1;
+        size /= 1024.0;
+    }
+    format!("{size:.2} {}", SUFFIX[position])
+}
+
+/// Lowercase hex encoding of `bytes`.
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -825,6 +888,22 @@ mod tests {
     }
 
     #[test]
+    fn highlighted_text_reads_as_written_and_other_elements_still_separate() {
+        let html = Html::parse_fragment(
+            "<p>The <b>Tokio</b> <b>runtime</b>. A <strong>meta</strong>search engine \
+             (<em>Rust</em>), <mark>러스트</mark>는\n  빠르다, tokio<b>-rs/</b>tokio</p>\
+             <table><tr><td><span>1.4 GB</span><span>5</span><i>a</i>b<!-- -->c</td></tr></table>",
+        );
+        let paragraph = select_one(&html, "p").unwrap().unwrap();
+        assert_eq!(
+            text(paragraph),
+            "The Tokio runtime. A metasearch engine (Rust), 러스트는 빠르다, tokio-rs/tokio"
+        );
+        let cell = select_one(&html, "td").unwrap().unwrap();
+        assert_eq!(text(cell), "1.4 GB 5 a b c");
+    }
+
+    #[test]
     fn tags_are_stripped_from_snippets() {
         assert_eq!(strip_tags("<b>bold</b> text"), "bold text");
     }
@@ -889,5 +968,45 @@ mod tests {
         assert_eq!(online_dictionary_direction("xx-yy hello"), None);
         assert_eq!(online_dictionary_direction("hello world"), None);
         assert_eq!(online_dictionary_direction("en-de"), None);
+    }
+
+    #[test]
+    fn is_http_url_accepts_only_lowercase_http_schemes() {
+        assert!(super::is_http_url("http://example.com"));
+        assert!(super::is_http_url("https://example.com/a"));
+        assert!(!super::is_http_url("HTTPS://example.com"));
+        assert!(!super::is_http_url(" https://example.com"));
+        assert!(!super::is_http_url("ftp://example.com"));
+        assert!(!super::is_http_url("//example.com"));
+        assert!(!super::is_http_url(""));
+    }
+
+    #[test]
+    fn humanize_bytes_matches_upstream_format() {
+        assert_eq!(super::humanize_bytes(0.0), "0.00 B ");
+        assert_eq!(super::humanize_bytes(1024.0), "1024.00 B ");
+        assert_eq!(super::humanize_bytes(1572864.0), "1.50 MB");
+        assert_eq!(super::humanize_bytes(1024f64.powi(4) * 2.0), "2.00 TB");
+        assert_eq!(super::humanize_bytes(1024f64.powi(6)), "1048576.00 TB");
+    }
+
+    #[test]
+    fn hex_encode_is_lowercase_and_zero_padded() {
+        assert_eq!(super::hex_encode(&[]), "");
+        assert_eq!(super::hex_encode(&[0x00, 0x0f, 0xa0, 0xff]), "000fa0ff");
+        let expected: String = (0u8..=255).map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            super::hex_encode(&(0u8..=255).collect::<Vec<_>>()),
+            expected
+        );
+    }
+
+    #[test]
+    fn quoted_entities_consume_the_complete_reference() {
+        use super::decode_entities;
+
+        assert_eq!(decode_entities("&apos;x"), "'x");
+        assert_eq!(decode_entities("&quot;x"), "\"x");
+        assert_eq!(decode_entities("&#39;x"), "'x");
     }
 }

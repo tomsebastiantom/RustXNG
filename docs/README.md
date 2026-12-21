@@ -1,59 +1,73 @@
-# ドキュメント案内
+# Documentation index
 
-RustXNG の文書は目的別に分かれています。初めての場合は README の Quick start から始めてください。
+RustXNG's docs are organized by purpose. Start with the root [README.md](../README.md)
+for a quick start, then use this index.
 
-## 導入と運用
+## Stability, architecture and operations
 
-- [AGENT-SETUP.md](AGENT-SETUP.md): エージェントが自分で導入する場合の手順（リリースバイナリ、検証、起動、確認記録）
-- [FAQ.md](FAQ.md): よくある質問と制約
-- [COMPATIBILITY.md](COMPATIBILITY.md): SearXNG との互換範囲、拡張パラメータ、`/readyz`、検証方法
-- [RDSH.md](RDSH.md): rdsh から使う場合の設定
-- [OBSERVABILITY.md](OBSERVABILITY.md): `/metrics` の系列、エンジンの健康状態（休止・サーキット）、アラート例と復旧手順、`/healthz`・`/readyz` との使い分け
-- [DEPENDENCIES.md](DEPENDENCIES.md): 依存のライセンス・禁止事項・取得元の検査（`deny.toml`）
-- [LIGHTWEIGHT.md](LIGHTWEIGHT.md): 既定 / 最小 / 全 feature の比較と既定を変えない判断
+- [STABILITY.md](STABILITY.md): the v1.0.0 public contract freeze (HTTP API, MCP tools, CLI, settings schema, index schema v4), SemVer and deprecation policy
+- [ARCHITECTURE.md](ARCHITECTURE.md): request flow, query understanding, adaptive routing, hybrid ranking, local index, crawler, content intelligence, research/evidence, trust and SSRF boundaries
+- [OPERATIONS.md](OPERATIONS.md): deployment, security checklist, monitoring, index runbook, graceful shutdown, disaster recovery, building and releasing without GitHub
+- [SUPPORT.md](SUPPORT.md): platform and runtime support matrix (what is locally verified vs CI/release verified)
+- [CLI.md](CLI.md): full reference for `rustxng`, `rustxng-index`, `rustxng-wikidump` — flags, profiles, environment variables, exit codes
+- [MIGRATION.md](MIGRATION.md): upgrading from 0.x (0.40–0.70) to 1.0.0
 
-## 検索・索引
+## Deployment
 
-- [LOCAL-INDEX.md](LOCAL-INDEX.md): 自前クロール索引の作成、定期巡回、検索、評価手順
-- [WIKIPEDIA-INDEX.md](WIKIPEDIA-INDEX.md): Wikipedia ダンプ索引の取り込み
-- [SEALQA.md](SEALQA.md): SealQA を用いたオフライン評価
-- [ACCURACY.md](ACCURACY.md): 精度に関する注意
+- [../deploy/README.md](../deploy/README.md): Docker Compose, single container, systemd, Kubernetes and reverse-proxy quickstart
 
-## プロバイダー
+## Setup and usage
 
-- [PROVIDERS.md](PROVIDERS.md): 既定で有効な検索元と確認した条件
-- [CLEAN-PROFILE.md](CLEAN-PROFILE.md): 外部検索を行わない構成
-- [provider-policy.json](provider-policy.json) / [provider-review-pending.json](provider-review-pending.json): 機械可読な台帳
-- [audit/](audit/): 監査の生記録
+- [AGENT-SETUP.md](AGENT-SETUP.md): install and run for AI agents (release binary, verification, startup)
+- [FAQ.md](FAQ.md): frequently asked questions and constraints
+- [COMPATIBILITY.md](COMPATIBILITY.md): SearXNG compatibility range, extension parameters, verification
+- [RDSH.md](RDSH.md): configuration for use from rdsh
+- [OBSERVABILITY.md](OBSERVABILITY.md): `/metrics` series, engine health, alert examples, `/healthz` vs `/readyz`
+- [DEPENDENCIES.md](DEPENDENCIES.md): dependency licenses, prohibitions and source checks (`deny.toml`)
+- [LIGHTWEIGHT.md](LIGHTWEIGHT.md): default build and optional database engines
 
-## API とエージェント
+## Search and indexing
 
-- [openapi.yaml](openapi.yaml): JSON API の仕様（`tools/test_openapi.py` がコードとの不一致を検出）
-- [CONTENT-API.md](CONTENT-API.md): `/map`・`/extract`・`/scrape`・`/crawl`・`/mcp`（サイト列挙、構造化抽出、ページ取得、サイト内クロール、HTTP の MCP）
-- [AGENT-OUTPUT.md](AGENT-OUTPUT.md): MCP の出力契約とトークン予算
-- [BENCHMARK-MULTILINGUAL.md](BENCHMARK-MULTILINGUAL.md): 多言語の品質評価セットと実行手順
-- [RANKING-QUALITY.md](RANKING-QUALITY.md): ランキング項と重複排除の変更、既定値の根拠、オフライン回帰
+- [LOCAL-INDEX.md](LOCAL-INDEX.md): building, scheduling, searching and evaluating the local crawl index (schema v4)
+- [WIKIPEDIA-INDEX.md](WIKIPEDIA-INDEX.md): importing a Wikipedia dump index
+- [SEALQA.md](SEALQA.md): offline evaluation with SealQA
+- [ACCURACY.md](ACCURACY.md): accuracy caveats
 
-## 性能と評価
+## Providers
 
-- [BENCHMARK.md](BENCHMARK.md): 過去の測定記録と現行 CI の範囲
-- [PERFORMANCE-2026-11-05.md](PERFORMANCE-2026-11-05.md): Standard 見直し時の測定
-- [engineering/PERFORMANCE.md](engineering/PERFORMANCE.md): 2026-11-16 以降の実測（起動・メモリ・索引・抽出）
+- [PROVIDERS.md](PROVIDERS.md): enabled search sources and verified conditions
+- [CLEAN-PROFILE.md](CLEAN-PROFILE.md): the no-external-search configuration
+- [provider-policy.json](provider-policy.json) / [provider-review-pending.json](provider-review-pending.json): machine-readable ledgers
+- [audit/](audit/): raw audit records
 
-## 開発とエンジニアリング記録
+## API and agents
 
-- [CONTRIBUTING.md](../CONTRIBUTING.md): 貢献の手順
-- [engineering/CURRENT_STATE.md](engineering/CURRENT_STATE.md): 現行バージョンの構成・公開エンドポイント・検証結果
-- [engineering/ROADMAP.md](engineering/ROADMAP.md): v0.40.0〜v1.0.0 のロードマップと各マイルストーンの到達条件
-- [engineering/SSRF-MATRIX.md](engineering/SSRF-MATRIX.md): 外部接続経路ごとの宛先・リダイレクト検証一覧
-- [engineering/DECISIONS.md](engineering/DECISIONS.md): 設計判断（ADR）
-- [engineering/RISKS.md](engineering/RISKS.md): 未解決事項と追跡項目
-- [engineering/EXECUTION_STATE.md](engineering/EXECUTION_STATE.md) / [engineering/AUDIT.md](engineering/AUDIT.md) / [engineering/RELEASE-PLAN.md](engineering/RELEASE-PLAN.md): v0.32.0 整備時の監査・分割記録
-- [engineering/final-audit/](engineering/final-audit/): 独立監査向けの過去スナップショット資料一式
+- [openapi.yaml](openapi.yaml): the JSON API spec (`tools/test_openapi.py` detects drift from the code)
+- [CONTENT-API.md](CONTENT-API.md): `/map`, `/extract`, `/scrape`, `/crawl`, `/mcp`
+- [AGENT-OUTPUT.md](AGENT-OUTPUT.md): MCP output contract, token budgets, content-trust notice
+- [BENCHMARK-MULTILINGUAL.md](BENCHMARK-MULTILINGUAL.md): multilingual quality set and how to run it
+- [RANKING-QUALITY.md](RANKING-QUALITY.md): ranking terms, dedup changes, offline regression
 
-## 移植の記録
+## Performance and evaluation
 
-- [PORTING.md](PORTING.md): 移植方針と差分
-- [PORT-MIGRATION.md](PORT-MIGRATION.md): 設定の移行
-- [COVERAGE.md](COVERAGE.md): エンジン網羅率
-- [RELEASING.md](RELEASING.md): リリース手順
+- [BENCHMARK.md](BENCHMARK.md): past measurements and current CI scope
+- [PERFORMANCE-2026-11-05.md](PERFORMANCE-2026-11-05.md): measurements during the standard-profile review
+- [engineering/PERFORMANCE.md](engineering/PERFORMANCE.md): measurements from 2026-11-16 on (startup, memory, index, extraction)
+
+## Development and engineering records
+
+- [../CONTRIBUTING.md](../CONTRIBUTING.md): how to contribute
+- [engineering/CURRENT_STATE.md](engineering/CURRENT_STATE.md): current version, endpoints, verification results
+- [engineering/ROADMAP.md](engineering/ROADMAP.md): the v0.40.0–v1.0.0 roadmap and milestone criteria
+- [engineering/SSRF-MATRIX.md](engineering/SSRF-MATRIX.md): destination and redirect validation per outbound path
+- [engineering/DECISIONS.md](engineering/DECISIONS.md): design decisions (ADRs)
+- [engineering/RISKS.md](engineering/RISKS.md): open items and tracking
+- [engineering/AUDIT.md](engineering/AUDIT.md): engineering audit records
+- [engineering/final-audit/](engineering/final-audit/): past snapshots for independent auditors
+
+## Porting records
+
+- [PORTING.md](PORTING.md): porting policy and differences
+- [PORT-MIGRATION.md](PORT-MIGRATION.md): configuration migration
+- [COVERAGE.md](COVERAGE.md): engine coverage
+- [RELEASING.md](RELEASING.md): release procedure

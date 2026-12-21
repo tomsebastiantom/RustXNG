@@ -31,10 +31,6 @@ fn site_base(meta: &EngineMeta) -> &str {
         .trim_end_matches('/')
 }
 
-fn is_http(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 /// Parse a counter cell, treating a missing or broken value as zero.
 fn int_or_zero(value: Option<String>) -> i64 {
     value
@@ -95,7 +91,7 @@ impl Engine for Nyaa {
             let Some(url) = absolute_url(&href, base) else {
                 continue;
             };
-            if !is_http(&url) {
+            if !is_http_url(&url) {
                 continue;
             }
             let category = children(row, "td:nth-child(1) a")

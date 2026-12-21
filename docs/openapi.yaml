@@ -1,681 +1,1782 @@
 openapi: 3.1.0
 info:
   title: RustXNG HTTP API
-  version: "0.70.1"
-  description: |
-    RustXNG の HTTP API のうち、機械可読な JSON を返す経路だけを記述する。
-    成功時の `/search?format=json` は SearXNG 互換。エラー本文は要求フォーマットに従う
-    （json は `{"error": "...", "error_kind": "validation"}` — 4xx は常に validation、
-    5xx は robots/ssrf/timeout/upstream/redirect/body/fetch のページ分類を引き継ぐ。
-    csv/rss/画像プロキシは text/plain、html はテンプレート）。
-    この仕様は実装の説明であり、提供元プロバイダーの利用条件を保証しない。
+  version: 1.2.0
+  description: >
+    The machine-readable (JSON-returning) routes of the RustXNG HTTP API.
+
+    A successful `/search?format=json` is SearXNG-compatible. Error bodies
+    follow
+
+    the requested format (JSON is `{"error": "...", "error_kind": "validation"}`
+    —
+
+    4xx are always validation; 5xx inherit the page error classes
+
+    robots/ssrf/timeout/upstream/redirect/body/fetch. csv/rss/image proxy are
+
+    text/plain, html is templated).
+
+    Even with `search.mode = local_only`, the explicit URL routes `/scrape`,
+
+    `/crawl`, `/map` and `/extract` fetch the requested URL directly.
+
+    This spec describes the implementation; it does not guarantee the terms of
+
+    the upstream providers.
   license:
     name: AGPL-3.0-or-later
 servers:
   - url: http://127.0.0.1:29483
-    description: 既定の loopback バインド
+    description: Default loopback bind
 components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: >-
+        `Authorization: Bearer <token>` with the configured `mcp.auth_token`.
+        Required on `/mcp` whenever a token is set.
   schemas:
     Error:
       type: object
-      required: [error]
+      required:
+        - error
       properties:
         error:
           type: string
-          description: 人が読む理由。
+          description: Human-readable reason.
         error_kind:
           type: string
-          description: |
-            機械可読な分類。4xx は常に `validation`、5xx はページエラーと同じ
-            `robots`/`ssrf`/`timeout`/`upstream`/`redirect`/`body`/`fetch` の分類を引き継ぐ。
+          description: >
+            Machine-readable classification. 4xx are always `validation`; 5xx
+            inherit the
+
+            same `robots`/`ssrf`/`timeout`/`upstream`/`redirect`/`body`/`fetch`
+            classes as
+
+            page errors.
     SearchResult:
       type: object
-      required: [url, title]
+      required:
+        - url
+        - title
       properties:
-        url: { type: string }
-        title: { type: string }
-        content: { type: string }
-        engine: { type: string }
-        engines: { type: array, items: { type: string } }
+        url:
+          type: string
+        title:
+          type: string
+        content:
+          type: string
+        engine:
+          type: string
+        engines:
+          type: array
+          items:
+            type: string
         positions:
           type: array
-          items: { type: integer, minimum: 1 }
-          description: engines と同じ並びの、各検索元での順位。
-        score: { type: number, description: 並べ替えに使った合計点 }
+          items:
+            type: integer
+            minimum: 1
+          description: Per-engine rank of this result, in the same order as `engines`.
+        score:
+          type: number
+          description: Total score used for ranking
         score_breakdown:
           $ref: '#/components/schemas/ScoreBreakdown'
-          description: explain=1 のときだけ返る score の内訳。
+          description: Breakdown of `score`, returned only with explain=1.
         relevance_score:
           type: number
           minimum: 0
           maximum: 1
-          description: URL・タイトル・スニペットがクエリ語を含む度合い（この実装の拡張）。
+          description: >-
+            How strongly URL, title and snippet contain the query terms
+            (extension of this implementation).
         merged_sources:
           type: array
-          items: { type: string }
-          description: この結果へ統合した重複・転載の「タイトル | URL」。統合がなければ省略される。
+          items:
+            type: string
+          description: >-
+            "title | url" of the duplicates/syndications merged into this
+            result. Omitted when nothing was merged.
         source_family:
           type: string
-          enum: [local, hybrid, external]
-          description: |
-            結果の出典。`local` は自前の索引だけ、`hybrid` は索引と外部エンジンの両方、
-            `external` は外部エンジンだけが返した結果。`external` は `search_mode` を返す応答でだけ付く。
-        category: { type: string }
+          enum:
+            - local
+            - hybrid
+            - external
+          description: >
+            Where the result came from. `local` is the own index only, `hybrid`
+            is the index
+
+            plus external engines, `external` is external engines only.
+            `external` is only
+
+            attached on responses that also carry `search_mode`.
+        category:
+          type: string
         raw_content:
           type: string
-          description: include_raw_content=1 のときだけ返る本文。
+          description: Page text, returned only with include_raw_content=1.
         raw_content_status:
           type: string
-          enum: [ok, not_requested, too_large, fetch_failed, robots_blocked, extract_failed, render_failed, unknown]
-        raw_content_error: { type: string }
+          enum:
+            - ok
+            - not_requested
+            - too_large
+            - fetch_failed
+            - robots_blocked
+            - extract_failed
+            - render_failed
+            - unknown
+        raw_content_error:
+          type: string
         raw_content_truncated:
           type: boolean
-          description: 本文が文字数上限か max_tokens で切られた。max_tokens で本文ごと省かれたときも true。
+          description: >-
+            The page text was cut at the character limit or by max_tokens. Also
+            true when max_tokens dropped the whole text.
     SearchMode:
       type: string
-      enum: [hybrid, local_first, local_only, external_only]
-      description: |
-        検索元の使い分け。`hybrid` は自前の索引と外部エンジンを並行して引く。`local_first` は
-        索引を先に引き、重複を統合した後の件数かスコアが足りないときだけ外部エンジンへ問い合わせる。
-        件数のしきい値 `search.local_first_min_results` は 1〜40。`local_only` は
-        索引だけを使い、外部へ問い合わせない。`external_only` は外部エンジンだけを使う
-        （`engines` で索引を明示した場合を除く）。
+      enum:
+        - hybrid
+        - local_first
+        - local_only
+        - external_only
+      description: >
+        Which sources to use. `hybrid` queries the own index and external
+        engines in
+
+        parallel. `local_first` queries the index first and only asks external
+        engines
+
+        when the merged count or score is below the threshold
+
+        (`search.local_first_min_results`, 1-40). `local_only` uses the index
+        alone and
+
+        never queries externally. `external_only` uses external engines alone
+        (unless the
+
+        index is named explicitly in `engines`).
     ScoreBreakdown:
       type: object
-      description: |
-        score の内訳。重複統合後は代表として残った結果の値。
-        score = (position + relevance + agreement + text_match + freshness - spam_penalty)
+      description: >
+        Breakdown of `score`; after dedup these are the values of the surviving
+
+        representative result.
+
+        score = (position + relevance + agreement + text_match + freshness -
+        spam_penalty)
+
         * page_factor + authority + language + embedding + site_promotion
-        （浮動小数点の丸め誤差を除いて一致する）。
-      required: [position, relevance, agreement, text_match, freshness, spam_penalty, page_factor, authority, language]
+
+        (equal up to floating-point rounding).
+      required:
+        - position
+        - relevance
+        - agreement
+        - text_match
+        - freshness
+        - spam_penalty
+        - page_factor
+        - authority
+        - language
       properties:
-        position: { type: number, description: 検索元の重みと順位の融合 }
-        relevance: { type: number, description: URL・タイトル・スニペットの関連度 }
-        agreement: { type: number, description: 独立した検索元の一致 }
-        text_match: { type: number, description: タイトルとスニペットの語・概念・質問の一致 }
-        freshness: { type: number, description: 公開日による加点 }
-        spam_penalty: { type: number, minimum: 0, description: 語の詰め込みによる減点（引く値） }
-        page_factor: { type: number, description: 深いページの割引係数。1 ページ目は 1 }
-        authority: { type: number, description: 正規サイトの加点。ミラーは負 }
-        language: { type: number, description: ページ言語の補正 }
-        embedding: { type: number, description: 埋め込み再順位付けの加点。0 なら省略される }
-        site_promotion: { type: number, description: サイト内再検索による補正。0 なら省略される }
+        position:
+          type: number
+          description: Fusion of engine weights and rank
+        relevance:
+          type: number
+          description: Relevance of URL, title and snippet
+        agreement:
+          type: number
+          description: Agreement of independent engines
+        text_match:
+          type: number
+          description: Term, concept and question match of title and snippet
+        freshness:
+          type: number
+          description: Bonus for publication date
+        spam_penalty:
+          type: number
+          minimum: 0
+          description: Penalty for keyword stuffing (the subtracted value)
+        page_factor:
+          type: number
+          description: Discount factor for deep pages. 1 on the first page
+        authority:
+          type: number
+          description: Bonus for canonical sites. Mirrors are negative
+        language:
+          type: number
+          description: Correction for the page language
+        embedding:
+          type: number
+          description: Bonus from embedding re-ranking. Omitted when 0
+        site_promotion:
+          type: number
+          description: Correction from in-site re-search. Omitted when 0
     QueryTerm:
       type: object
-      required: [text, weight, is_entity]
+      required:
+        - text
+        - weight
+        - is_entity
       properties:
-        text: { type: string }
-        weight: { type: number, minimum: 0, maximum: 1 }
-        is_entity: { type: boolean }
+        text:
+          type: string
+        weight:
+          type: number
+          minimum: 0
+          maximum: 1
+        is_entity:
+          type: boolean
     QueryUnderstanding:
       type: object
-      description: 語彙規則だけによる検索語の解析結果。検索元へ送る語は書き換えない。
-      required: [normalized, language, intent, intent_confidence, freshness, terms, entities]
+      description: >-
+        Lexical analysis of the query terms. The terms sent to the engines are
+        not rewritten.
+      required:
+        - normalized
+        - language
+        - intent
+        - intent_confidence
+        - freshness
+        - terms
+        - entities
       properties:
-        normalized: { type: string, description: 空白を正規化した検索語 }
-        language: { type: string, enum: [ja, ko, en], description: 文字種から推定した言語 }
+        normalized:
+          type: string
+          description: Query with normalized whitespace
+        language:
+          type: string
+          enum:
+            - ja
+            - ko
+            - en
+          description: Language estimated from the character classes
         intent:
           type: string
-          enum: [informational, navigational, factual, code_technical, news]
+          enum:
+            - informational
+            - navigational
+            - factual
+            - code_technical
+            - news
         intent_confidence:
           type: integer
           minimum: 0
           maximum: 255
-          description: 意図の語彙スコア。2 以上のときだけ検索元の優先順位に使う。
+          description: Lexical intent score. Only used for engine prioritization from 2 up.
         freshness:
-          description: '鮮度の要求。年の指定があれば {"year": 2026} の形になる。'
+          description: >-
+            Freshness requirement. With a year given it takes the form {"year":
+            2026}.
           oneOf:
-            - { type: string, enum: [any, recent] }
+            - type: string
+              enum:
+                - any
+                - recent
             - type: object
-              required: [year]
+              required:
+                - year
               additionalProperties: false
               properties:
-                year: { type: integer, minimum: 0, maximum: 65535 }
+                year:
+                  type: integer
+                  minimum: 0
+                  maximum: 65535
         terms:
           type: array
-          items: { $ref: '#/components/schemas/QueryTerm' }
-        entities: { type: array, items: { type: string } }
+          items:
+            $ref: '#/components/schemas/QueryTerm'
+        entities:
+          type: array
+          items:
+            type: string
     SearchResponse:
       type: object
       properties:
-        query: { type: string }
-        number_of_results: { type: integer }
+        query:
+          type: string
+        number_of_results:
+          type: integer
         query_understanding:
           $ref: '#/components/schemas/QueryUnderstanding'
-          description: explain=1 のときだけ返る検索語の解析結果。
+          description: Query analysis, returned only with explain=1.
         search_mode:
           $ref: '#/components/schemas/SearchMode'
-          description: |
-            実際に使ったモード。mode か explain=1 を指定したとき、または設定の search.mode が
-            hybrid 以外のときだけ返る。
+          description: >
+            The mode actually used. Returned when `mode` or explain=1 was given,
+            or when the
+
+            configured search.mode is not hybrid.
         fallback_used:
           type: boolean
-          description: local_first で外部エンジンへ問い合わせたとき true。search_mode と同時に返る。
+          description: >-
+            True when local_first had to query external engines. Returned
+            together with search_mode.
         evidence:
           $ref: '#/components/schemas/EvidenceBundle'
-          description: include_evidence=1 のときだけ返る、返却した結果（先頭 128 件まで）の根拠。
+          description: >-
+            Grounding of the returned results (first 128 only), returned only
+            with include_evidence=1.
         truncated_by_budget:
           type: boolean
-          description: max_tokens に収めるため内容を削ったとき true。削っていなければ省略される。
+          description: >-
+            True when content was cut to fit max_tokens. Omitted when nothing
+            was cut.
         results:
           type: array
-          items: { $ref: '#/components/schemas/SearchResult' }
-        suggestions: { type: array, items: { type: string } }
+          items:
+            $ref: '#/components/schemas/SearchResult'
+        suggestions:
+          type: array
+          items:
+            type: string
         unresponsive_engines:
           type: array
-          items: { type: array, items: { type: string } }
+          items:
+            type: array
+            items:
+              type: string
         suspended_engines:
           type: array
-          description: 休止中エンジンの理由と残り秒数（この実装の拡張）。空なら省略される。
-          items: { $ref: '#/components/schemas/SuspendedEngine' }
+          description: >-
+            Reasons and remaining seconds of suspended engines (extension of
+            this implementation). Omitted when empty.
+          items:
+            $ref: '#/components/schemas/SuspendedEngine'
     SuspendedEngine:
       type: object
-      required: [engine, reason, seconds_remaining]
+      required:
+        - engine
+        - reason
+        - seconds_remaining
       properties:
-        engine: { type: string }
-        reason: { type: string }
-        seconds_remaining: { type: integer, minimum: 0, description: 切り上げた残り秒数 }
+        engine:
+          type: string
+        reason:
+          type: string
+        seconds_remaining:
+          type: integer
+          minimum: 0
+          description: Remaining seconds, rounded up
     EngineStats:
       type: object
-      required: [requests, results, errors, timeouts, http_errors, total_time, latency_ewma]
+      required:
+        - requests
+        - results
+        - errors
+        - timeouts
+        - http_errors
+        - total_time
+        - latency_ewma
       properties:
-        requests: { type: integer, minimum: 0 }
-        results: { type: integer, minimum: 0 }
-        errors: { type: integer, minimum: 0 }
-        timeouts: { type: integer, minimum: 0 }
-        http_errors: { type: integer, minimum: 0 }
-        total_time: { type: number, minimum: 0, description: 応答時間の合計秒数 }
-        latency_ewma: { type: number, minimum: 0, description: 応答時間の指数加重移動平均（秒）。観測前とタイムアウト後は 0 }
+        requests:
+          type: integer
+          minimum: 0
+        results:
+          type: integer
+          minimum: 0
+        errors:
+          type: integer
+          minimum: 0
+        timeouts:
+          type: integer
+          minimum: 0
+        http_errors:
+          type: integer
+          minimum: 0
+        total_time:
+          type: number
+          minimum: 0
+          description: Total response time in seconds
+        latency_ewma:
+          type: number
+          minimum: 0
+          description: >-
+            EWMA of the response time in seconds. 0 before any observation and
+            after a timeout
     EngineSnapshot:
       type: object
-      required: [engine, stats, consecutive_failures, suspended, suspended_for, resting, resting_for, circuit, circuit_open_for, circuit_failure_ratio, circuit_samples]
+      required:
+        - engine
+        - stats
+        - consecutive_failures
+        - suspended
+        - suspended_for
+        - resting
+        - resting_for
+        - circuit
+        - circuit_open_for
+        - circuit_failure_ratio
+        - circuit_samples
       properties:
-        engine: { type: string }
-        stats: { $ref: '#/components/schemas/EngineStats' }
-        consecutive_failures: { type: integer, minimum: 0 }
-        suspended: { type: boolean }
-        suspended_for: { type: number, minimum: 0, description: 休止の残り秒数 }
-        suspension_reason: { type: [string, "null"] }
-        resting: { type: boolean, description: 空結果の連続で一時的に外れている }
-        resting_for: { type: number, minimum: 0, description: 空結果による休みの残り秒数 }
+        engine:
+          type: string
+        stats:
+          $ref: '#/components/schemas/EngineStats'
+        consecutive_failures:
+          type: integer
+          minimum: 0
+        suspended:
+          type: boolean
+        suspended_for:
+          type: number
+          minimum: 0
+          description: Remaining suspension seconds
+        suspension_reason:
+          type:
+            - string
+            - 'null'
+        resting:
+          type: boolean
+          description: Temporarily out after a streak of empty results
+        resting_for:
+          type: number
+          minimum: 0
+          description: Remaining rest seconds after empty results
         circuit:
           type: string
-          enum: [closed, open, half_open]
-        circuit_open_for: { type: number, minimum: 0, description: half-open 試行までの秒数 }
-        circuit_failure_ratio: { type: number, minimum: 0, maximum: 1 }
-        circuit_samples: { type: integer, minimum: 0 }
+          enum:
+            - closed
+            - open
+            - half_open
+        circuit_open_for:
+          type: number
+          minimum: 0
+          description: Seconds until the half-open probe
+        circuit_failure_ratio:
+          type: number
+          minimum: 0
+          maximum: 1
+        circuit_samples:
+          type: integer
+          minimum: 0
+    EngineReadiness:
+      type: object
+      required:
+        - engine
+        - available
+        - suspended
+        - resting
+        - circuit
+      properties:
+        engine:
+          type: string
+        available:
+          type: boolean
+          description: >-
+            Whether the engine may be picked as a routing target right now: not
+            suspended or resting, and the circuit is not open. A half-open
+            circuit still counts as available.
+        suspended:
+          type: boolean
+        resting:
+          type: boolean
+          description: Temporarily out after a streak of empty results
+        circuit:
+          type: string
+          enum:
+            - closed
+            - open
+            - half_open
     Readiness:
       type: object
-      required: [ready, engines, local_index, reasons]
+      required:
+        - ready
+        - engines
+        - local_index
+        - reasons
+        - engine_status
       properties:
-        ready: { type: boolean }
-        engines: { type: integer, minimum: 0 }
-        local_index: { type: boolean }
+        settings_schema_version:
+          type: integer
+          minimum: 1
+          description: Absent on older servers.
+        ready:
+          type: boolean
+        engines:
+          type: integer
+          minimum: 0
+        local_index:
+          type: boolean
         reasons:
           type: array
-          items: { type: string }
+          items:
+            type: string
+        degraded:
+          type: array
+          items:
+            type: string
+          description: >-
+            Configured optional indexes that failed to open while another search
+            source remains available. Omitted when empty.
+        engine_status:
+          type: array
+          items:
+            $ref: '#/components/schemas/EngineReadiness'
+          description: >-
+            In-memory state of every configured engine, including engines that
+            failed to initialise. Runtime unavailability does not change `ready`
+            or the HTTP status.
     MappedUrl:
       type: object
-      required: [url, depth, source]
+      required:
+        - url
+        - depth
+        - source
       properties:
-        url: { type: string }
-        depth: { type: integer, minimum: 0, maximum: 255 }
+        url:
+          type: string
+        depth:
+          type: integer
+          minimum: 0
+          maximum: 255
         source:
           type: string
-          enum: [robots_sitemap, sitemap_index, seed_links]
-        lastmod: { type: string, description: "sitemap が同じ <url> ブロックで宣言した <lastmod>" }
+          enum:
+            - robots_sitemap
+            - sitemap_index
+            - seed_links
+        lastmod:
+          type: string
+          description: The <lastmod> the sitemap declared in the same <url> block
     MapReport:
       type: object
-      required: [seed, origin, used_sitemap, truncated, urls, errors, elapsed_ms]
+      required:
+        - seed
+        - origin
+        - used_sitemap
+        - truncated
+        - urls
+        - errors
+        - elapsed_ms
       properties:
-        seed: { type: string }
-        origin: { type: string }
-        used_sitemap: { type: boolean }
-        truncated: { type: boolean }
+        seed:
+          type: string
+        origin:
+          type: string
+        used_sitemap:
+          type: boolean
+        truncated:
+          type: boolean
         urls:
           type: array
-          items: { $ref: '#/components/schemas/MappedUrl' }
+          items:
+            $ref: '#/components/schemas/MappedUrl'
         errors:
           type: array
-          items: { type: string }
+          items:
+            type: string
         elapsed_ms:
           type: integer
           minimum: 0
-          description: マッピング全体の壁時計時間。
+          description: Wall-clock time of the whole mapping.
     Record:
       type: object
-      required: [fields, source, path]
+      required:
+        - fields
+        - source
+        - path
       properties:
         id:
-          type: [string, "null"]
-          description: ページが名付けたときだけ入るレコードの識別子。
+          type:
+            - string
+            - 'null'
+          description: Record identifier, only when the page named one.
         fields:
           type: object
-          additionalProperties: { type: string }
+          additionalProperties:
+            type: string
         source:
           type: string
-          enum: [jsonld, definition-list, table, document]
-        path: { type: string }
+          enum:
+            - jsonld
+            - definition-list
+            - table
+            - document
+        path:
+          type: string
     ExtractReport:
       type: object
-      required: [url, records, truncated, elapsed_ms]
+      required:
+        - url
+        - records
+        - truncated
+        - elapsed_ms
       properties:
-        url: { type: string, description: 最終的に配信された URL（リダイレクト後） }
+        url:
+          type: string
+          description: Final delivered URL (after redirects)
         records:
           type: array
-          items: { $ref: '#/components/schemas/Record' }
-        truncated: { type: boolean }
+          items:
+            $ref: '#/components/schemas/Record'
+        truncated:
+          type: boolean
         elapsed_ms:
           type: integer
           minimum: 0
-          description: 取得と抽出を合わせた壁時計時間。
+          description: Wall-clock time of fetch plus extraction.
     ScrapeResult:
       type: object
-      required: [url, status, elapsed_ms, truncated]
+      required:
+        - url
+        - status
+        - elapsed_ms
+        - truncated
       properties:
-        url: { type: string, description: 最終的に配信された URL（リダイレクト後） }
+        url:
+          type: string
+          description: Final delivered URL (after redirects)
         status:
           type: string
-          enum: [ok, error, not_modified]
-          description: "not_modified は条件付き取得で 304 のとき（markup フィールドは空）"
-        error: { type: string }
+          enum:
+            - ok
+            - error
+            - not_modified
+          description: >-
+            "not_modified" is a conditional fetch answered with 304 (markup
+            fields are empty)
+        error:
+          type: string
         error_kind:
           type: string
-          enum: [robots, ssrf, timeout, upstream, redirect, body, fetch, validation]
-          description: "error の機械可読分類（robots=再試行不可・timeout=再試行可候補）。502 エンベロープにも同名で入る"
+          enum:
+            - robots
+            - ssrf
+            - timeout
+            - upstream
+            - redirect
+            - body
+            - fetch
+            - validation
+          description: >-
+            Machine-readable classification of `error` (robots = not retryable,
+            timeout = retryable candidate). The 502 envelope carries the same
+            name
         retry_after_secs:
           type: integer
           minimum: 0
-          description: "上流の Retry-After が数値で送られたときの秒数（HTTP-date 形式は error 本文のみ）"
-        elapsed_ms: { type: integer, minimum: 0 }
-        truncated: { type: boolean, description: markdown/raw が max_chars で切られた、または max_tokens で内容が削られた }
+          description: >-
+            Seconds from a numeric upstream Retry-After (the HTTP-date form
+            stays in the error text only)
+        elapsed_ms:
+          type: integer
+          minimum: 0
+        truncated:
+          type: boolean
+          description: >-
+            markdown/raw was cut at max_chars, or content was dropped by
+            max_tokens
         truncated_by_budget:
           type: boolean
-          description: max_tokens に収めるため内容を削ったとき true。削っていなければ省略される。
+          description: >-
+            True when content was cut to fit max_tokens. Omitted when nothing
+            was cut.
         fetched_at:
           type: string
           format: date-time
-          description: 本文を取得または再検証した時刻（RFC 3339 UTC）。ページキャッシュから返したときは要求より古い。
-        title: { type: string, description: "<title> または og:title" }
-        description: { type: string, description: "meta[name=description] または og:description" }
-        canonical: { type: string, description: "配信 URL で解決した link[rel=canonical]" }
-        image: { type: string, description: "og:image/twitter:image のリード画像（配信 URL で解決）" }
-        language: { type: string, description: "<html lang> の値" }
+          description: >-
+            When the body was fetched or revalidated (RFC 3339 UTC). Older than
+            the request when served from the page cache.
+        title:
+          type: string
+          description: <title> or og:title
+        description:
+          type: string
+          description: meta[name=description] or og:description
+        canonical:
+          type: string
+          description: link[rel=canonical] resolved against the delivered URL
+        image:
+          type: string
+          description: >-
+            Lead image from og:image/twitter:image, resolved against the
+            delivered URL
+        language:
+          type: string
+          description: The <html lang> value
         media_type:
           type: string
-          enum: [pdf]
-          description: "pdf のときのみ返る。markup 由来のフィールドが空なのは失敗ではなく性質上のもの"
-        last_modified: { type: string, description: "最終レスポンスの Last-Modified（サーバが送ったときのみ）" }
-        etag: { type: string, description: "最終レスポンスの ETag（サーバが送ったときのみ。条件付き再取得の入力）" }
-        digest: { type: string, description: "パイプラインが消費した body の sha256 hex（sha256:<64hex> 形式）。fingerprint が可読本文だけなのに対し、配信コンテンツ全体の変更を検知できる" }
-        author: { type: string, description: "meta[name=author] 等で宣言された著者" }
-        published: { type: string, description: "article:published_time 等で宣言された公開日時" }
-        modified: { type: string, description: "article:modified_time 等で宣言された更新日時" }
+          enum:
+            - pdf
+          description: >-
+            Returned only for pdf. Empty markup-derived fields are a property of
+            the format, not a failure
+        last_modified:
+          type: string
+          description: Last-Modified of the final response (only when the server sent it)
+        etag:
+          type: string
+          description: >-
+            ETag of the final response (only when the server sent it). Input for
+            conditional re-fetch
+        digest:
+          type: string
+          description: >-
+            sha256 hex of the consumed body in sha256:<64hex> form. Unlike the
+            fingerprint it detects changes of the whole delivered content
+        author:
+          type: string
+          description: Author declared via meta[name=author] etc.
+        published:
+          type: string
+          description: Publication time declared via article:published_time etc.
+        modified:
+          type: string
+          description: Update time declared via article:modified_time etc.
         feeds:
           type: array
-          items: { type: string }
-          description: "link[rel=alternate] で広告された RSS/Atom/JSON Feed（配信 URL で解決、最大 8 件）"
+          items:
+            type: string
+          description: >-
+            RSS/Atom/JSON feeds advertised via link[rel=alternate] (resolved,
+            max 8)
         robots:
           type: string
-          description: "meta[name=robots] と X-Robots-Tag をマージしたインデックス制限（例: \"noindex,nofollow\"）。制限なしでは省略"
+          description: >-
+            Indexing restrictions merged from meta[name=robots] and X-Robots-Tag
+            (e.g. "noindex,nofollow"). Omitted when unrestricted
         alternates:
           type: object
-          additionalProperties: { type: string }
-          description: "link[rel=alternate][hreflang] の言語バリアント（lang → 解決済み URL、最大 16 件、x-default 含む）"
-        next: { type: string, description: "Link ヘッダの rel=next を配信 URL で解決（RFC 8288 ページネーション）" }
-        prev: { type: string, description: "Link ヘッダの rel=prev を配信 URL で解決" }
-        redirects: { type: integer, description: "最終 URL へ辿ったリダイレクト回数（HTTP + meta refresh 1ホップ、直接配信では省略）" }
-        markdown: { type: string, description: 構造を保持した Markdown（見出し・リンク・リスト・コードフェンス・引用・表）。PDF では抽出テキスト }
+          additionalProperties:
+            type: string
+          description: >-
+            Language variants from link[rel=alternate][hreflang] (lang →
+            resolved URL, max 16, including x-default)
+        next:
+          type: string
+          description: >-
+            rel=next of the Link header resolved against the delivered URL (RFC
+            8288 pagination)
+        prev:
+          type: string
+          description: rel=prev of the Link header resolved against the delivered URL
+        redirects:
+          type: integer
+          description: >-
+            Number of redirects followed to the final URL (HTTP plus one
+            meta-refresh hop; omitted when delivered directly)
+        markdown:
+          type: string
+          description: >-
+            Markdown preserving structure (headings, links, lists, code fences,
+            quotes, tables). For PDF the extracted text
         links:
           type: array
-          items: { type: string }
-          description: 同一 origin の正規化済みリンク（ページごと最大 2000 件）
+          items:
+            type: string
+          description: Normalized same-origin links (max 2000 per page)
         records:
           type: array
-          items: { $ref: '#/components/schemas/Record' }
-        raw: { type: string }
+          items:
+            $ref: '#/components/schemas/Record'
+        raw:
+          type: string
         chunks:
           type: array
-          items: { $ref: '#/components/schemas/ContentChunk' }
-          description: formats に chunks を含めたときだけ返る。max_chars で切った Markdown を分割したもの。
+          items:
+            $ref: '#/components/schemas/ContentChunk'
+          description: >-
+            Returned only when `chunks` is in formats. The truncated Markdown
+            split into semantic chunks.
         fingerprint:
           type: string
-          pattern: '^[0-9a-f]{16}$'
-          description: 可読本文全体の content fingerprint（16 桁 hex）
+          pattern: ^[0-9a-f]{16}$
+          description: Content fingerprint of the whole readable text (16 hex digits)
     ScrapeBatchReport:
       type: object
-      required: [results, elapsed_ms]
+      required:
+        - results
+        - elapsed_ms
       properties:
         results:
           type: array
-          items: { $ref: '#/components/schemas/ScrapeResult' }
-          description: 要求順の結果。max_tokens に収まらない末尾の結果は省かれる。
+          items:
+            $ref: '#/components/schemas/ScrapeResult'
+          description: >-
+            Results in request order. Trailing results that do not fit
+            max_tokens are dropped.
         truncated_by_budget:
           type: boolean
-          description: max_tokens に収めるため内容を削ったとき true。削っていなければ省略される。
+          description: >-
+            True when content was cut to fit max_tokens. Omitted when nothing
+            was cut.
         elapsed_ms:
           type: integer
           minimum: 0
-          description: バッチ全体の壁時計時間。
+          description: Wall-clock time of the whole batch.
     CrawledPage:
       type: object
-      required: [url, depth, status, truncated]
+      required:
+        - url
+        - depth
+        - status
+        - truncated
       properties:
-        url: { type: string, description: 最終的に配信された URL（リダイレクト後） }
-        depth: { type: integer, minimum: 0 }
+        url:
+          type: string
+          description: Final delivered URL (after redirects)
+        depth:
+          type: integer
+          minimum: 0
         status:
           type: string
-          enum: [ok, error]
-        error: { type: string }
+          enum:
+            - ok
+            - error
+        error:
+          type: string
         error_kind:
           type: string
-          enum: [robots, ssrf, timeout, upstream, redirect, body, fetch, validation]
-          description: "error の機械可読分類（robots=再試行不可・timeout=再試行可候補）"
+          enum:
+            - robots
+            - ssrf
+            - timeout
+            - upstream
+            - redirect
+            - body
+            - fetch
+            - validation
+          description: >-
+            Machine-readable classification of `error` (robots = not retryable,
+            timeout = retryable candidate)
         retry_after_secs:
           type: integer
           minimum: 0
-          description: "上流の Retry-After が数値で送られたときの秒数（HTTP-date 形式は error 本文のみ）"
-        fetched_at: { type: string, format: date-time, description: 本文を取得した時刻（RFC 3339 UTC）。読めなかったページでは省略 }
-        title: { type: string, description: "<title> または og:title" }
+          description: >-
+            Seconds from a numeric upstream Retry-After (the HTTP-date form
+            stays in the error text only)
+        fetched_at:
+          type: string
+          format: date-time
+          description: When the page was read (RFC 3339 UTC). Omitted on unreadable pages
+        title:
+          type: string
+          description: <title> or og:title
         media_type:
           type: string
-          enum: [pdf]
-          description: 配信ボディが文書（PDF）だったときのみ。title/links が空なのは形式由来。
-        last_modified: { type: string, description: "最終レスポンスの Last-Modified（サーバが送ったときのみ）" }
-        etag: { type: string, description: "最終レスポンスの ETag（サーバが送ったときのみ）" }
-        digest: { type: string, description: "パイプラインが消費した body の sha256 hex（sha256:<64hex> 形式）" }
-        author: { type: string, description: "meta[name=author] 等で宣言された著者" }
-        published: { type: string, description: "article:published_time 等で宣言された公開日時" }
-        modified: { type: string, description: "article:modified_time 等で宣言された更新日時" }
+          enum:
+            - pdf
+          description: >-
+            Only when the delivered body is a document (PDF). Empty title/links
+            are a property of the format.
+        last_modified:
+          type: string
+          description: Last-Modified of the final response (only when the server sent it)
+        etag:
+          type: string
+          description: ETag of the final response (only when the server sent it)
+        digest:
+          type: string
+          description: sha256 hex of the consumed body in sha256:<64hex> form
+        author:
+          type: string
+          description: Author declared via meta[name=author] etc.
+        published:
+          type: string
+          description: Publication time declared via article:published_time etc.
+        modified:
+          type: string
+          description: Update time declared via article:modified_time etc.
         robots:
           type: string
-          description: "meta[name=robots] と X-Robots-Tag をマージしたインデックス制限（例: \"noindex,nofollow\"）。制限なしでは省略"
-        next: { type: string, description: "Link ヘッダの rel=next を配信 URL で解決（RFC 8288 ページネーション）" }
-        prev: { type: string, description: "Link ヘッダの rel=prev を配信 URL で解決" }
-        redirects: { type: integer, description: "最終 URL へ辿ったリダイレクト回数（直接配信では省略）" }
-        markdown: { type: string, description: 構造を保持した Markdown }
+          description: >-
+            Indexing restrictions merged from meta[name=robots] and X-Robots-Tag
+            (e.g. "noindex,nofollow"). Omitted when unrestricted
+        next:
+          type: string
+          description: >-
+            rel=next of the Link header resolved against the delivered URL (RFC
+            8288 pagination)
+        prev:
+          type: string
+          description: rel=prev of the Link header resolved against the delivered URL
+        redirects:
+          type: integer
+          description: >-
+            Number of redirects followed to the final URL (omitted when
+            delivered directly)
+        markdown:
+          type: string
+          description: Markdown preserving structure
         chunks:
           type: array
-          items: { $ref: '#/components/schemas/ContentChunk' }
-          description: include_chunks 指定時のみ。返却した Markdown を分割したもの。
+          items:
+            $ref: '#/components/schemas/ContentChunk'
+          description: >-
+            Returned only with include_chunks. The returned Markdown split into
+            chunks.
         links:
           type: array
-          items: { type: string }
-          description: include_links 指定時のみ（ページごと最大 2000 件）
+          items:
+            type: string
+          description: Returned only with include_links (max 2000 per page)
         fingerprint:
-          type: [string, "null"]
-          pattern: '^[0-9a-f]{16}$'
-          description: 可読本文の fingerprint。読めなかったページは null。
-        truncated: { type: boolean, description: markdown が max_chars で切られた、または max_tokens で内容が削られた }
-        elapsed_ms: { type: integer, description: このページの取得+解析にかかったミリ秒 }
+          type:
+            - string
+            - 'null'
+          pattern: ^[0-9a-f]{16}$
+          description: Fingerprint of the readable text. null on unreadable pages.
+        truncated:
+          type: boolean
+          description: markdown was cut at max_chars, or content was dropped by max_tokens
+        elapsed_ms:
+          type: integer
+          description: Milliseconds for fetch plus analysis of this page
         alternates:
           type: object
-          additionalProperties: { type: string }
-          description: "link[rel=alternate][hreflang] の言語バリアント（lang → 解決済み URL、最大 16 件）"
-        language: { type: string, description: "<html lang> の値" }
-        description: { type: string, description: "meta[name=description] または og:description" }
-        canonical: { type: string, description: "link[rel=canonical]（配信 URL で解決）" }
-        image: { type: string, description: "og:image/twitter:image のリード画像（配信 URL で解決）" }
+          additionalProperties:
+            type: string
+          description: Language variants from link[rel=alternate][hreflang] (max 16)
+        language:
+          type: string
+          description: The <html lang> value
+        description:
+          type: string
+          description: meta[name=description] or og:description
+        canonical:
+          type: string
+          description: link[rel=canonical] resolved against the delivered URL
+        image:
+          type: string
+          description: >-
+            Lead image from og:image/twitter:image, resolved against the
+            delivered URL
         feeds:
           type: array
-          items: { type: string }
-          description: ページが広告する syndication feed の URL（解決済み）
+          items:
+            type: string
+          description: Syndication feed URLs the page advertises (resolved)
         records:
           type: array
-          items: { $ref: '#/components/schemas/Record' }
-          description: include_records 指定時のみ（ページごと最大 8 件）
+          items:
+            $ref: '#/components/schemas/Record'
+          description: Returned only with include_records (max 8 per page)
     CrawlReport:
       type: object
-      required: [seed, pages, truncated, elapsed_ms, errors]
+      required:
+        - seed
+        - pages
+        - truncated
+        - elapsed_ms
+        - errors
       properties:
-        seed: { type: string }
+        seed:
+          type: string
         pages:
           type: array
-          items: { $ref: '#/components/schemas/CrawledPage' }
-        truncated: { type: boolean, description: ページ数・期限・max_tokens のいずれかで打ち切られた }
+          items:
+            $ref: '#/components/schemas/CrawledPage'
+        truncated:
+          type: boolean
+          description: Cut off by the page limit, the deadline or max_tokens
         truncated_by_budget:
           type: boolean
-          description: max_tokens に収めるため内容を削ったとき true。削っていなければ省略される。
-        elapsed_ms: { type: integer, minimum: 0 }
+          description: >-
+            True when content was cut to fit max_tokens. Omitted when nothing
+            was cut.
+        elapsed_ms:
+          type: integer
+          minimum: 0
         errors:
           type: array
-          items: { type: string }
+          items:
+            type: string
     ContentChunk:
       type: object
-      description: |
-        Markdown の意味的な一区切り。`char_start`/`char_end` は Markdown 内の Unicode 文字オフセットで、
-        `text` はその範囲そのもの。コードフェンスと表は、通常の大きさなら途中で分割しない。
-      required: [id, index, heading_path, kind, text, char_start, char_end, token_count]
+      description: >
+        One semantic chunk of the Markdown. `char_start`/`char_end` are Unicode
+        character
+
+        offsets into the Markdown and `text` is exactly that range. Code fences
+        and tables
+
+        are not split mid-block at normal sizes.
+      required:
+        - id
+        - index
+        - heading_path
+        - kind
+        - text
+        - char_start
+        - char_end
+        - token_count
       properties:
-        id: { type: string }
-        index: { type: integer, minimum: 0 }
-        heading_path: { type: array, items: { type: string }, description: 上位から順の見出し }
-        kind: { type: string, enum: [Prose, Code, Table, List, Mixed] }
-        text: { type: string }
-        char_start: { type: integer, minimum: 0 }
-        char_end: { type: integer, minimum: 0 }
-        token_count: { type: integer, minimum: 0, description: 指定した tokenizer での正確なトークン数 }
+        id:
+          type: string
+        index:
+          type: integer
+          minimum: 0
+        heading_path:
+          type: array
+          items:
+            type: string
+          description: Headings from outermost to innermost
+        kind:
+          type: string
+          enum:
+            - Prose
+            - Code
+            - Table
+            - List
+            - Mixed
+        text:
+          type: string
+        char_start:
+          type: integer
+          minimum: 0
+        char_end:
+          type: integer
+          minimum: 0
+        token_count:
+          type: integer
+          minimum: 0
+          description: Exact token count with the requested tokenizer
     SourceTimestamps:
       type: object
-      required: [fetched_at]
+      required:
+        - fetched_at
       properties:
-        published_at: { type: string, description: 解釈できた日付は RFC 3339 UTC、できなければ元の文字列 }
-        modified_at: { type: string }
-        fetched_at: { type: string }
+        published_at:
+          type: string
+          description: >-
+            RFC 3339 UTC when the date was interpretable, otherwise the original
+            string
+        modified_at:
+          type: string
+        fetched_at:
+          type: string
     GroundedSource:
       type: object
-      required: [source_id, url, title, cluster_id, independent, timestamps, paragraph_count]
+      required:
+        - source_id
+        - url
+        - title
+        - cluster_id
+        - independent
+        - timestamps
+        - paragraph_count
       properties:
-        source_id: { type: string, description: "`s1` が最初の出典" }
-        url: { type: string }
-        canonical_url: { type: string }
-        title: { type: string }
-        cluster_id: { type: integer, minimum: 0 }
-        independent: { type: boolean, description: 同じ出所とみなした出典がほかに無い }
-        timestamps: { $ref: '#/components/schemas/SourceTimestamps' }
-        paragraph_count: { type: integer, minimum: 0 }
+        source_id:
+          type: string
+          description: '"s1" is the first source'
+        url:
+          type: string
+        canonical_url:
+          type: string
+        title:
+          type: string
+        cluster_id:
+          type: integer
+          minimum: 0
+        independent:
+          type: boolean
+          description: No other source is considered the same origin
+        timestamps:
+          $ref: '#/components/schemas/SourceTimestamps'
+        paragraph_count:
+          type: integer
+          minimum: 0
     LocatedQuote:
       type: object
-      description: 出典から見つけた引用。`char_start`/`char_end` は出典本文の Unicode 文字オフセット。
-      required: [quote_id, source_id, source_url, paragraph_id, quote, char_start, char_end, score, matched_terms, verified, timestamps]
+      description: >-
+        A quote found in a source. `char_start`/`char_end` are Unicode character
+        offsets into the source text.
+      required:
+        - quote_id
+        - source_id
+        - source_url
+        - paragraph_id
+        - quote
+        - char_start
+        - char_end
+        - score
+        - matched_terms
+        - verified
+        - timestamps
       properties:
-        quote_id: { type: string }
-        source_id: { type: string }
-        source_url: { type: string }
-        paragraph_id: { type: string }
-        quote: { type: string }
-        char_start: { type: integer, minimum: 0 }
-        char_end: { type: integer, minimum: 0 }
-        score: { type: number, minimum: 0, maximum: 1, description: 引用が含む検索語の割合 }
-        matched_terms: { type: array, items: { type: string } }
-        verified: { type: boolean, description: 引用が出典の段落に実在すると確認できた }
-        timestamps: { $ref: '#/components/schemas/SourceTimestamps' }
+        quote_id:
+          type: string
+        source_id:
+          type: string
+        source_url:
+          type: string
+        paragraph_id:
+          type: string
+        quote:
+          type: string
+        char_start:
+          type: integer
+          minimum: 0
+        char_end:
+          type: integer
+          minimum: 0
+        score:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: Fraction of the query terms the quote contains
+        matched_terms:
+          type: array
+          items:
+            type: string
+        verified:
+          type: boolean
+          description: The quote was confirmed to exist in a paragraph of the source
+        timestamps:
+          $ref: '#/components/schemas/SourceTimestamps'
     SourceCluster:
       type: object
-      required: [cluster_id, canonical_host, member_source_ids, reason]
+      required:
+        - cluster_id
+        - canonical_host
+        - member_source_ids
+        - reason
       properties:
-        cluster_id: { type: integer, minimum: 0 }
-        canonical_host: { type: string }
-        member_source_ids: { type: array, items: { type: string } }
+        cluster_id:
+          type: integer
+          minimum: 0
+        canonical_host:
+          type: string
+        member_source_ids:
+          type: array
+          items:
+            type: string
         reason:
           type: string
-          enum: [same_domain, shared_canonical, near_duplicate_content, merged_syndication]
+          enum:
+            - same_domain
+            - shared_canonical
+            - near_duplicate_content
+            - merged_syndication
     IndependenceReport:
       type: object
-      description: 出典が互いに独立かどうか。同じドメインや転載は 1 つのクラスタに数える。
-      required: [total_sources, independent_clusters, independence_ratio, clusters]
+      description: >-
+        Whether the sources are independent of each other. Same domain or
+        syndication counts as one cluster.
+      required:
+        - total_sources
+        - independent_clusters
+        - independence_ratio
+        - clusters
       properties:
-        total_sources: { type: integer, minimum: 0 }
-        independent_clusters: { type: integer, minimum: 0 }
-        independence_ratio: { type: number, minimum: 0, maximum: 1 }
+        total_sources:
+          type: integer
+          minimum: 0
+        independent_clusters:
+          type: integer
+          minimum: 0
+        independence_ratio:
+          type: number
+          minimum: 0
+          maximum: 1
         clusters:
           type: array
-          items: { $ref: '#/components/schemas/SourceCluster' }
+          items:
+            $ref: '#/components/schemas/SourceCluster'
     ClaimExcerpt:
       type: object
-      required: [source_id, source_url, paragraph_id, text, char_start, char_end]
+      required:
+        - source_id
+        - source_url
+        - paragraph_id
+        - text
+        - char_start
+        - char_end
       properties:
-        source_id: { type: string }
-        source_url: { type: string }
-        paragraph_id: { type: string }
-        text: { type: string }
-        char_start: { type: integer, minimum: 0 }
-        char_end: { type: integer, minimum: 0 }
+        source_id:
+          type: string
+        source_url:
+          type: string
+        paragraph_id:
+          type: string
+        text:
+          type: string
+        char_start:
+          type: integer
+          minimum: 0
+        char_end:
+          type: integer
+          minimum: 0
     TopicComparison:
       type: object
-      required: [topic_terms, supporting_sources, independent_support_count, excerpts, consensus]
+      required:
+        - topic_terms
+        - supporting_sources
+        - independent_support_count
+        - excerpts
+        - consensus
       properties:
-        topic_terms: { type: array, items: { type: string } }
-        supporting_sources: { type: array, items: { type: string } }
-        independent_support_count: { type: integer, minimum: 0 }
+        topic_terms:
+          type: array
+          items:
+            type: string
+        supporting_sources:
+          type: array
+          items:
+            type: string
+        independent_support_count:
+          type: integer
+          minimum: 0
         excerpts:
           type: array
-          items: { $ref: '#/components/schemas/ClaimExcerpt' }
+          items:
+            $ref: '#/components/schemas/ClaimExcerpt'
         consensus:
           type: string
-          enum: [strong_consensus, partial_agreement, single_source, conflicting]
+          enum:
+            - strong_consensus
+            - partial_agreement
+            - single_source
+            - conflicting
     EvidenceConflict:
       type: object
-      description: 独立した 2 つの出典の食い違い。規則だけで検出し、どちらが正しいかは判断しない。
-      required: [conflict_kind, topic_terms, claim_a, claim_b, summary]
+      description: >-
+        A disagreement between two independent sources. Detected by rules only;
+        which side is right is not judged.
+      required:
+        - conflict_kind
+        - topic_terms
+        - claim_a
+        - claim_b
+        - summary
       properties:
         conflict_kind:
           type: string
-          enum: [numeric_discrepancy, date_discrepancy, polarity_conflict]
-        topic_terms: { type: array, items: { type: string } }
-        claim_a: { $ref: '#/components/schemas/ClaimExcerpt' }
-        claim_b: { $ref: '#/components/schemas/ClaimExcerpt' }
-        summary: { type: string }
+          enum:
+            - numeric_discrepancy
+            - date_discrepancy
+            - polarity_conflict
+        topic_terms:
+          type: array
+          items:
+            type: string
+        claim_a:
+          $ref: '#/components/schemas/ClaimExcerpt'
+        claim_b:
+          $ref: '#/components/schemas/ClaimExcerpt'
+        summary:
+          type: string
     EvidenceBundle:
       type: object
-      description: LLM を使わずに組み立てた根拠。引用の位置と検証、出典の独立性、出典間の一致と食い違い。
-      required: [query, generated_at, sources, quotes, independence, comparisons, conflicts]
+      description: >-
+        Evidence assembled without an LLM. Quote locations and verification,
+        source independence, agreement and disagreement between sources.
+      required:
+        - query
+        - generated_at
+        - sources
+        - quotes
+        - independence
+        - comparisons
+        - conflicts
       properties:
-        query: { type: string }
-        generated_at: { type: string, format: date-time }
+        query:
+          type: string
+        generated_at:
+          type: string
+          format: date-time
         sources:
           type: array
-          items: { $ref: '#/components/schemas/GroundedSource' }
+          items:
+            $ref: '#/components/schemas/GroundedSource'
         quotes:
           type: array
-          items: { $ref: '#/components/schemas/LocatedQuote' }
-        independence: { $ref: '#/components/schemas/IndependenceReport' }
+          items:
+            $ref: '#/components/schemas/LocatedQuote'
+        independence:
+          $ref: '#/components/schemas/IndependenceReport'
         comparisons:
           type: array
-          items: { $ref: '#/components/schemas/TopicComparison' }
+          items:
+            $ref: '#/components/schemas/TopicComparison'
         conflicts:
           type: array
-          items: { $ref: '#/components/schemas/EvidenceConflict' }
+          items:
+            $ref: '#/components/schemas/EvidenceConflict'
     CitationCheck:
       type: object
-      required: [citation, source_index, sentence, in_range, supported, matched_terms]
+      required:
+        - citation
+        - source_index
+        - sentence
+        - in_range
+        - supported
+        - matched_terms
       properties:
-        citation: { type: string, description: "レポート中の表記（例: `[1]`）" }
-        source_index: { type: integer, minimum: 0, description: 1 から数えた出典番号 }
-        sentence: { type: string }
-        in_range: { type: boolean, description: その番号の出典が存在する }
-        supported: { type: boolean, description: 出典の本文が主張の語を十分に含む }
-        matched_terms: { type: array, items: { type: string } }
+        citation:
+          type: string
+          description: The notation in the report (e.g. `[1]`)
+        source_index:
+          type: integer
+          minimum: 0
+          description: 1-based source number
+        sentence:
+          type: string
+        in_range:
+          type: boolean
+          description: A source with that number exists
+        supported:
+          type: boolean
+          description: The source text contains enough of the claim terms
+        matched_terms:
+          type: array
+          items:
+            type: string
     ResearchRequest:
       type: object
-      description: 省略した上限には設定の値を使う。
-      required: [question]
+      description: Omitted limits fall back to the configured values.
+      required:
+        - question
       properties:
-        question: { type: string, minLength: 1, maxLength: 2048 }
+        question:
+          type: string
+          minLength: 1
+          maxLength: 2048
         queries:
           type: array
-          items: { type: string, maxLength: 2048 }
-          description: 計画の代わりに使う検索語。重複を除き max_queries 件まで使う。
-        max_queries: { type: integer, minimum: 1, maximum: 10, description: 最初の段階の検索数。範囲外は丸める }
-        max_sources: { type: integer, minimum: 1, maximum: 50, description: レポートの出典数。範囲外は丸める }
-        depth: { type: integer, minimum: 1, maximum: 3, description: "1（既定）は検索と本文取得、2 は構造化抽出と追加検索、3 はサイトマップと関連ページ。範囲外は 400" }
-        timeout_secs: { type: integer, minimum: 1, description: 全体の期限（秒）。research.deadline が上限 }
-        max_requests: { type: integer, minimum: 1, maximum: 60, description: 検索・ページ取得・サイトマップ・LLM 呼び出しの合計回数。範囲外は丸める }
-        max_tokens: { type: integer, minimum: 256, maximum: 64000, description: JSON 全体のトークン上限。範囲外は 400 }
-        tokenizer: { type: string, enum: [cl100k_base, o200k_base], description: 既定 cl100k_base }
-        include_evidence: { type: boolean, description: 既定は depth 2 以上で true }
-        stream: { type: boolean, description: 途中経過を逐次返す。形式の既定は sse }
-        stream_format: { type: string, enum: [sse, ndjson], description: 指定すると stream も有効になる }
+          items:
+            type: string
+            maxLength: 2048
+          description: >-
+            Search terms used instead of a plan. Duplicates removed, up to
+            max_queries used.
+        max_queries:
+          type: integer
+          minimum: 1
+          maximum: 10
+          description: >-
+            Number of searches in the first stage. Out-of-range values are
+            clamped
+        max_sources:
+          type: integer
+          minimum: 1
+          maximum: 50
+          description: Number of sources in the report. Out-of-range values are clamped
+        depth:
+          type: integer
+          minimum: 1
+          maximum: 3
+          description: >-
+            1 (default) searches and reads pages, 2 adds structured extraction
+            and follow-up searches, 3 adds site maps and related pages. Out of
+            range is a 400
+        timeout_secs:
+          type: integer
+          minimum: 1
+          description: Overall deadline in seconds. research.deadline is the upper bound
+        max_requests:
+          type: integer
+          minimum: 1
+          maximum: 60
+          description: >-
+            Total number of searches, page fetches, sitemap reads and LLM calls.
+            Out-of-range values are clamped
+        max_tokens:
+          type: integer
+          minimum: 256
+          maximum: 64000
+          description: Token limit of the whole JSON. Out of range is a 400
+        tokenizer:
+          type: string
+          enum:
+            - cl100k_base
+            - o200k_base
+          description: Default cl100k_base
+        include_evidence:
+          type: boolean
+          description: Default true at depth 2 and up
+        stream:
+          type: boolean
+          description: Return progress events as they happen. Default format is sse
+        stream_format:
+          type: string
+          enum:
+            - sse
+            - ndjson
+          description: Setting it also enables stream
     ResearchSource:
       type: object
-      required: [url, title, content, query, source_id, stage]
+      required:
+        - url
+        - title
+        - content
+        - query
+        - source_id
+        - stage
       properties:
-        url: { type: string }
-        title: { type: string }
-        content: { type: string, description: ページ本文。fetched_at が無ければ検索スニペット }
-        query: { type: string, description: この出典を見つけた検索語 }
-        source_id: { type: string, description: "evidence が使う ID。`s1` は `[1]` の出典" }
-        stage: { type: integer, minimum: 1, maximum: 3, description: 出典を見つけた段階 }
-        published: { type: string }
-        modified: { type: string }
-        fetched_at: { type: string, format: date-time, description: ページを読んだ時刻。スニペットだけの出典では省略 }
+        url:
+          type: string
+        title:
+          type: string
+        content:
+          type: string
+          description: Page text. Search snippet when fetched_at is absent
+        query:
+          type: string
+          description: The search term that found this source
+        source_id:
+          type: string
+          description: The id evidence uses. `s1` is the source of `[1]`
+        stage:
+          type: integer
+          minimum: 1
+          maximum: 3
+          description: Stage that found the source
+        published:
+          type: string
+        modified:
+          type: string
+        fetched_at:
+          type: string
+          format: date-time
+          description: When the page was read. Omitted for snippet-only sources
     BudgetUsage:
       type: object
-      required: [elapsed_ms, requests_used, max_requests, tokens_used, max_tokens, budget_exhausted]
+      required:
+        - elapsed_ms
+        - requests_used
+        - max_requests
+        - tokens_used
+        - max_tokens
+        - budget_exhausted
       properties:
-        elapsed_ms: { type: integer, minimum: 0 }
-        requests_used: { type: integer, minimum: 0, description: 開始した検索・ページ取得・サイトマップの数。LLM が有効なら計画と統合の呼び出しも 1 回ずつ数える }
-        max_requests: { type: integer, minimum: 0 }
-        tokens_used: { type: integer, minimum: 0, description: このレポートの JSON のトークン数 }
-        max_tokens: { type: [integer, "null"] }
-        budget_exhausted: { type: boolean }
+        elapsed_ms:
+          type: integer
+          minimum: 0
+        requests_used:
+          type: integer
+          minimum: 0
+          description: >-
+            Started searches, page fetches and sitemap reads. With an LLM
+            enabled the planning and synthesis calls also count as one each
+        max_requests:
+          type: integer
+          minimum: 0
+        tokens_used:
+          type: integer
+          minimum: 0
+          description: Token count of this report's JSON
+        max_tokens:
+          type:
+            - integer
+            - 'null'
+        budget_exhausted:
+          type: boolean
     ResearchReport:
       type: object
-      description: 調査結果。予算切れや中断でも、それまでに集めた内容を返す。
-      required: [question, queries, sources, report, llm_used, elapsed_ms, status, truncated, depth, stages_completed, budget_usage]
+      description: >-
+        The research result. Even on budget exhaustion or cancellation, what was
+        gathered so far is returned.
+      required:
+        - question
+        - queries
+        - sources
+        - report
+        - llm_used
+        - elapsed_ms
+        - status
+        - truncated
+        - depth
+        - stages_completed
+        - budget_usage
       properties:
-        question: { type: string }
-        queries: { type: array, items: { type: string }, description: 実際に検索した語。追加検索を含む }
+        question:
+          type: string
+        queries:
+          type: array
+          items:
+            type: string
+          description: Search terms actually used, follow-ups included
         sources:
           type: array
-          items: { $ref: '#/components/schemas/ResearchSource' }
-          description: 重複を除いた出典。良いものから順
-        report: { type: [string, "null"], description: "`[n]` 引用付きの Markdown。LLM 未設定なら null" }
-        llm_used: { type: boolean }
-        elapsed_ms: { type: integer, minimum: 0 }
-        status: { type: string, enum: [complete, partial, cancelled] }
-        truncated: { type: boolean, description: 予算か中断で省いた内容がある }
+          items:
+            $ref: '#/components/schemas/ResearchSource'
+          description: Deduplicated sources, best first
+        report:
+          type:
+            - string
+            - 'null'
+          description: Markdown with `[n]` citations. null when no LLM is configured
+        llm_used:
+          type: boolean
+        content_trust:
+          type: string
+          enum:
+            - untrusted
+            - derived_untrusted
+          description: >-
+            Trust label for fetched content or a report derived from it. Omitted
+            when unavailable.
+        note:
+          type: string
+          description: Trust caveat for sources and the report. Omitted when unavailable.
+        elapsed_ms:
+          type: integer
+          minimum: 0
+        status:
+          type: string
+          enum:
+            - complete
+            - partial
+            - cancelled
+        truncated:
+          type: boolean
+          description: Budget or cancellation left something out
         stop_reason:
           type: string
-          enum: [timeout, request_budget, token_budget, cancelled]
-          description: 打ち切った理由。最後まで終えたときは省略
-        depth: { type: integer, minimum: 1, maximum: 3 }
-        stages_completed: { type: integer, minimum: 0, maximum: 3 }
-        budget_usage: { $ref: '#/components/schemas/BudgetUsage' }
+          enum:
+            - timeout
+            - request_budget
+            - token_budget
+            - cancelled
+          description: Why it was cut off. Omitted when it ran to the end
+        depth:
+          type: integer
+          minimum: 1
+          maximum: 3
+        stages_completed:
+          type: integer
+          minimum: 0
+          maximum: 3
+        budget_usage:
+          $ref: '#/components/schemas/BudgetUsage'
         extracted_records:
           type: array
-          items: { type: object, additionalProperties: true }
-          description: 読んだページの構造化レコード（Record に取得元の `url` を加えた形、depth 2 以上）。空なら省略
-        mapped_urls: { type: array, items: { type: string }, description: 上位サイトが宣言する URL（depth 3）。空なら省略 }
+          items:
+            type: object
+            additionalProperties: true
+          description: >-
+            Structured records of the read pages (Record plus the origin `url`,
+            depth 2 and up). Omitted when empty
+        mapped_urls:
+          type: array
+          items:
+            type: string
+          description: URLs the top sites declare (depth 3). Omitted when empty
         evidence:
           $ref: '#/components/schemas/EvidenceBundle'
-          description: include_evidence が有効なときだけ返る。
+          description: Returned only when include_evidence is enabled.
         citation_checks:
           type: array
-          items: { $ref: '#/components/schemas/CitationCheck' }
-          description: report の `[n]` 引用を出典と照合した結果。空なら省略
+          items:
+            $ref: '#/components/schemas/CitationCheck'
+          description: >-
+            Result of checking the `[n]` citations in report against the
+            sources. Omitted when empty
+    Config:
+      type: object
+      description: >-
+        The body of `GET /config` — the public settings and the engine list, in
+        the shape upstream clients expect.
+      required:
+        - version
+        - instance_name
+        - categories
+        - engines
+        - plugins
+        - locales
+        - default_locale
+        - autocomplete
+        - safe_search
+        - default_theme
+        - brand
+        - limiter
+        - doi_resolvers
+        - default_doi_resolver
+        - public_instance
+      properties:
+        version:
+          type: string
+          description: Version string of the running binary
+        instance_name:
+          type: string
+        categories:
+          type: array
+          items:
+            type: string
+        engines:
+          type: array
+          items:
+            $ref: '#/components/schemas/ConfigEngine'
+        plugins:
+          type: array
+          items:
+            $ref: '#/components/schemas/ConfigPlugin'
+        locales:
+          type: object
+          additionalProperties:
+            type: string
+          description: Locale id → display label.
+        default_locale:
+          type: string
+        autocomplete:
+          type: string
+        safe_search:
+          type: integer
+          minimum: 0
+          maximum: 2
+        default_theme:
+          type: string
+        brand:
+          $ref: '#/components/schemas/ConfigBrand'
+        limiter:
+          type: object
+          required:
+            - enabled
+          properties:
+            enabled:
+              type: boolean
+              description: Whether server.limiter is active
+        doi_resolvers:
+          type: array
+          items:
+            type: string
+        default_doi_resolver:
+          type: string
+        public_instance:
+          type: boolean
+    ConfigEngine:
+      type: object
+      required:
+        - name
+        - categories
+        - shortcut
+        - enabled
+        - paging
+        - language_support
+        - languages
+        - regions
+        - safesearch
+        - time_range_support
+        - timeout
+      properties:
+        name:
+          type: string
+        categories:
+          type: array
+          items:
+            type: string
+        shortcut:
+          type: string
+        enabled:
+          type: boolean
+        paging:
+          type: boolean
+        language_support:
+          type: boolean
+        languages:
+          type: array
+          items:
+            type: string
+          description: Always empty; the engine trait does not track per-engine languages
+        regions:
+          type: array
+          items:
+            type: string
+          description: Always empty; same reason
+        safesearch:
+          type: boolean
+        time_range_support:
+          type: boolean
+        timeout:
+          type: number
+          description: Per-engine timeout in seconds
+    ConfigPlugin:
+      type: object
+      required:
+        - name
+        - enabled
+      properties:
+        name:
+          type: string
+          description: Plugin id
+        enabled:
+          type: boolean
+    ConfigBrand:
+      type: object
+      properties:
+        CONTACT_URL:
+          type: string
+        DOCS_URL:
+          type: string
+        GIT_URL:
+          type: string
+        GIT_BRANCH:
+          type: string
+        ISSUE_URL:
+          type: string
+        NEW_ISSUE_URL:
+          type: string
+        PRIVACYPOLICY_URL:
+          type: string
+        DONATION_URL:
+          type: string
+  responses:
+    McpUnauthorized:
+      description: Missing or wrong Bearer token (when mcp.auth_token is set)
+    McpForbidden:
+      description: >-
+        Host not in mcp.allowed_hosts, or a rejected Origin (DNS-rebinding
+        protection)
+    McpRateLimited:
+      description: Rate limited (limiter); Retry-After may be attached
   parameters:
     Tokenizer:
       name: tokenizer
       in: query
       required: false
-      schema: { type: string, enum: [cl100k_base, o200k_base] }
-      description: max_tokens の数え方。既定 cl100k_base。未知の名前は 400。
+      schema:
+        type: string
+        enum:
+          - cl100k_base
+          - o200k_base
+      description: >-
+        How max_tokens is counted. Default cl100k_base. An unknown name is a
+        400.
     MaxTokens:
       name: max_tokens
       in: query
       required: false
-      schema: { type: integer, minimum: 256, maximum: 64000 }
-      description: |
-        JSON 応答全体のトークン上限。範囲外は 400。収まらない分は削り、`truncated_by_budget`
-        （`/research` では `truncated` と `stop_reason`）で知らせる。`/research` 以外では、必須項目だけでも
-        収まらなければ 400。
-    Q:
+      schema:
+        type: integer
+        minimum: 256
+        maximum: 64000
+      description: >
+        Token limit of the whole JSON response. Out of range is a 400. What does
+        not fit is
+
+        cut and reported via `truncated_by_budget` (`/research` reports
+        `truncated` and
+
+        `stop_reason`). Outside `/research`, a 400 is returned when even the
+        required fields
+
+        do not fit.
+    AutocompleteQ:
       name: q
       in: query
       required: false
-      schema: { type: string, maxLength: 2048 }
-      description: 検索語。空なら 400。2048 文字を超えると 400。
+      schema:
+        type: string
+        maxLength: 256
+      description: >-
+        Truncated to the first 256 characters. Missing or blank input returns an
+        empty array.
+    Q:
+      name: q
+      in: query
+      required: true
+      schema:
+        type: string
+        maxLength: 2048
+      description: The query. Empty is a 400. Over 2048 characters is a 400.
 paths:
   /search:
     get:
@@ -683,391 +1784,1261 @@ paths:
       summary: Search
       parameters:
         - $ref: '#/components/parameters/Q'
-        - { name: format, in: query, schema: { type: string, enum: [html, json, csv, rss] }, description: "既定 html。instance の search.formats に無ければ 400。" }
-        - { name: categories, in: query, schema: { type: string }, description: カンマ区切り }
-        - { name: category, in: query, schema: { type: string } }
-        - { name: engines, in: query, schema: { type: string }, description: カンマ区切りの検索元名 }
-        - { name: engine, in: query, schema: { type: string } }
-        - { name: language, in: query, schema: { type: string } }
-        - { name: locale, in: query, schema: { type: string } }
-        - { name: pageno, in: query, schema: { type: integer, minimum: 1, maximum: 1000 }, description: "1..=1000。超過は 400（engine の offset 演算を守るため）。" }
-        - { name: safesearch, in: query, schema: { type: integer, minimum: 0, maximum: 2 } }
-        - { name: time_range, in: query, schema: { type: string } }
-        - { name: timeout_limit, in: query, schema: { type: number, exclusiveMinimum: 0 }, description: 有限値のみ。上限は aggregator::MAX_TIMEOUT_LIMIT。 }
-        - { name: strict_engines, in: query, schema: { type: string, enum: ['0', '1', 'true', 'false', 'on', 'off', 'yes', 'no'] }, description: "未知の engine 名を 400 にする（既定は SearXNG 互換のフォールバック）。" }
-        - { name: max_results, in: query, schema: { type: integer, minimum: 1, maximum: 200 }, description: "指定時の結果件数の上限。省略時は検索で集約した結果を返す。" }
-        - { name: include_domains, in: query, schema: { type: string } }
-        - { name: exclude_domains, in: query, schema: { type: string } }
-        - { name: include_raw_content, in: query, schema: { type: string, enum: ['0', '1', 'true', 'false', 'on', 'off', 'yes', 'no'] } }
-        - { name: accept_language, in: query, schema: { type: string }, description: 本文取得の言語優先順位（例 ko-KR,ko;q=0.9）。 }
-        - { name: full, in: query, schema: { type: string }, description: "1 で timings などを含む詳細 JSON。" }
-        - { name: explain, in: query, schema: { type: string, enum: ['0', '1', 'true', 'false', 'on', 'off', 'yes', 'no'] }, description: "1 で JSON に score_breakdown と query_understanding を加える。応答サイズは増え、順位はそのまま。max_results で件数を制限できる。" }
-        - { name: strategy, in: query, schema: { type: string, enum: [parallel, staged] } }
+        - name: format
+          in: query
+          schema:
+            type: string
+            enum:
+              - html
+              - json
+              - csv
+              - rss
+          description: Default html. A value not in the instance search.formats is a 400.
+        - name: categories
+          in: query
+          schema:
+            type: string
+          description: Comma-separated
+        - name: category
+          in: query
+          schema:
+            type: string
+        - name: engines
+          in: query
+          schema:
+            type: string
+          description: Comma-separated engine names
+        - name: engine
+          in: query
+          schema:
+            type: string
+        - name: language
+          in: query
+          schema:
+            type: string
+        - name: locale
+          in: query
+          schema:
+            type: string
+        - name: pageno
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+          description: >-
+            1..=1000. Above that is a 400 (to protect the engines' offset
+            arithmetic).
+        - name: safesearch
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 2
+        - name: time_range
+          in: query
+          schema:
+            type: string
+        - name: timeout_limit
+          in: query
+          schema:
+            type: number
+            exclusiveMinimum: 0
+          description: >-
+            Finite values only. The upper bound is
+            aggregator::MAX_TIMEOUT_LIMIT.
+        - name: theme
+          in: query
+          schema:
+            type: string
+          description: >-
+            Theme for this html response: simple, auto, dark or black. Any other
+            value is a 400.
+        - name: autocomplete
+          in: query
+          schema:
+            type: string
+          description: >-
+            Suggestion backend for this html response: none, duckduckgo,
+            wikipedia or mwmbl. Any other value is a 400. A local_only instance
+            or request never asks a remote backend.
+        - name: enabled_engines
+          in: query
+          schema:
+            type: string
+          description: >-
+            Comma-separated engine names to re-enable for this request; wins
+            over disabled_engines and the cookie. Unknown names are ignored, and
+            local_only still applies.
+        - name: strict_engines
+          in: query
+          schema:
+            type: string
+            enum:
+              - '0'
+              - '1'
+              - 'true'
+              - 'false'
+              - 'on'
+              - 'off'
+              - 'yes'
+              - 'no'
+          description: >-
+            Turn unknown engine names in `engines=` into a 400 (default is the
+            SearXNG-compatible fallback).
+        - name: disabled_engines
+          in: query
+          schema:
+            type: string
+          description: Comma-separated engine names to disable for this request.
+        - name: enabled_plugins
+          in: query
+          schema:
+            type: string
+          description: Comma-separated plugin ids to enable for this request.
+        - name: disabled_plugins
+          in: query
+          schema:
+            type: string
+          description: Comma-separated plugin ids to disable for this request.
+        - name: image_proxy
+          in: query
+          schema:
+            type: string
+          description: >-
+            1/true/yes/on routes result images through /image_proxy,
+            0/false/no/off disables it (html responses). Any other value is a
+            400.
+        - name: max_results
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+          description: >-
+            Upper bound on the number of results when given. Without it, all
+            aggregated results are returned.
+        - name: include_domains
+          in: query
+          schema:
+            type: string
+        - name: exclude_domains
+          in: query
+          schema:
+            type: string
+        - name: include_raw_content
+          in: query
+          schema:
+            type: string
+            enum:
+              - '0'
+              - '1'
+              - 'true'
+              - 'false'
+              - 'on'
+              - 'off'
+              - 'yes'
+              - 'no'
+        - name: accept_language
+          in: query
+          schema:
+            type: string
+          description: Language priority for raw page fetches (e.g. ko-KR,ko;q=0.9).
+        - name: full
+          in: query
+          schema:
+            type: string
+          description: 1 returns the rich JSON with timings and counters.
+        - name: explain
+          in: query
+          schema:
+            type: string
+            enum:
+              - '0'
+              - '1'
+              - 'true'
+              - 'false'
+              - 'on'
+              - 'off'
+              - 'yes'
+              - 'no'
+          description: >-
+            1 adds score_breakdown and query_understanding to the JSON. The
+            response grows, the ranking does not change. max_results can limit
+            the count.
+        - name: strategy
+          in: query
+          schema:
+            type: string
+            enum:
+              - parallel
+              - staged
         - name: mode
           in: query
           allowEmptyValue: true
           schema:
             anyOf:
               - $ref: '#/components/schemas/SearchMode'
-              - { type: string, enum: [''] }
-          description: |
-            空文字 (`mode=`) は省略と同じ扱い。省略時は設定の search.mode。未知の値は 400。
-            設定が local_only のとき、または外部エンジンが
-            1 つもないときは、どの値を指定しても local_only として扱う。local_only では
-            include_raw_content=1 でも本文を取得しない。
+              - type: string
+                enum:
+                  - ''
+          description: >
+            An empty value (`mode=`) is treated like an omitted one. When
+            omitted, the configured
+
+            search.mode applies. An unknown value is a 400.
+
+            When the configuration is local_only, or no external engine exists
+            at all, every
+
+            value is treated as local_only. In local_only, include_raw_content=1
+            does not fetch
+
+            page text either.
         - name: include_evidence
           in: query
-          schema: { type: string, enum: ['0', '1', 'true', 'false', 'on', 'off', 'yes', 'no'] }
-          description: |
-            1 で JSON に evidence を加える。返却した結果の本文（include_raw_content=1 のとき）か
-            スニペットから、LLM を使わずに引用・独立性・食い違いをまとめる。対象は先頭 128 件の結果で、
-            それより後の結果は evidence に含まれない。max_tokens で本文を削ったときは、残した本文から
-            作り直す。html/csv/rss では無視するが、どの形式でも未知の値は 400。
+          schema:
+            type: string
+            enum:
+              - '0'
+              - '1'
+              - 'true'
+              - 'false'
+              - 'on'
+              - 'off'
+              - 'yes'
+              - 'no'
+          description: >
+            1 adds `evidence` to the JSON. From the page text of the returned
+            results
+
+            (include_raw_content=1) or their snippets, quotes, independence and
+            disagreements
+
+            are assembled without an LLM. The target is the first 128 results;
+            results after
+
+            them are not included in evidence. When max_tokens cut page text,
+            evidence is
+
+            rebuilt from the retained text. Ignored for html/csv/rss, but an
+            unknown value is a
+
+            400 in every format.
         - $ref: '#/components/parameters/Tokenizer'
         - $ref: '#/components/parameters/MaxTokens'
       responses:
         '200':
-          description: 検索結果
+          description: Search results
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/SearchResponse' }
+              schema:
+                $ref: '#/components/schemas/SearchResponse'
+        '302':
+          description: >-
+            An engine answered with a redirect target; the Location header
+            carries it
+          headers:
+            Location:
+              schema:
+                type: string
         '400':
-          description: 入力不正（format 不正、q 空、q 過長、pageno 超過、timeout_limit 不正、mode 不正、tokenizer/max_tokens/include_evidence 不正、engine エラー）
+          description: >-
+            Invalid input (bad format, empty q, q too long, pageno out of range,
+            bad timeout_limit, bad mode, bad
+            tokenizer/max_tokens/include_evidence, engine error)
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema:
+                $ref: '#/components/schemas/Error'
         '429':
-          description: limiter（server.limiter 有効時）。Retry-After 付き。
+          description: Limiter (when server.limiter is enabled). Retry-After attached.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema:
+                $ref: '#/components/schemas/Error'
     post:
       operationId: postSearch
-      summary: Search（フォーム送信）
+      summary: Search (form submission)
       requestBody:
         content:
           application/x-www-form-urlencoded:
-            schema: { type: object, additionalProperties: { type: string } }
+            schema:
+              type: object
+              additionalProperties:
+                type: string
       responses:
-        '200': { description: get と同じ }
-        '400': { description: get と同じ }
+        '200':
+          description: Same as GET
+        '302':
+          description: Same redirect behavior as GET
+          headers:
+            Location:
+              schema:
+                type: string
+        '400':
+          description: Same as GET
+        '408':
+          description: Request body read timed out
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: Request body exceeds 64 KiB
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '415':
+          description: Expected application/x-www-form-urlencoded
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit exceeded. Retry-After attached.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /autocompleter:
     get:
       operationId: getAutocompleter
-      summary: 検索候補
-      description: 既知のバックエンド（duckduckgo / wikipedia / mwmbl）だけを対象にし、全体 5 秒で打ち切る。limiter の対象。
+      summary: Query suggestions
+      description: >-
+        Only the known backends (duckduckgo / wikipedia / mwmbl), cut off after
+        5 seconds overall. Subject to the limiter.
       parameters:
-        - $ref: '#/components/parameters/Q'
-        - { name: backend, in: query, schema: { type: string }, description: カンマ区切り。未知の名前は無視される。 }
-        - { name: locale, in: query, schema: { type: string } }
+        - $ref: '#/components/parameters/AutocompleteQ'
+        - name: backend
+          in: query
+          schema:
+            type: string
+          description: Comma-separated. Unknown names are ignored.
+        - name: locale
+          in: query
+          schema:
+            type: string
       responses:
         '200':
-          description: 候補の配列
+          description: Array of suggestions
           content:
             application/json:
-              schema: { type: array, items: { type: string } }
+              schema:
+                type: array
+                items:
+                  type: string
+        '400':
+          description: Invalid locale
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '429':
-          description: limiter
+          description: Limiter
   /map:
     get:
       operationId: getMap
-      summary: サイトの URL 一覧（上流にない拡張）
-      description: |
-        robots.txt の Sitemap 宣言 → sitemap index → シードページのリンクの順に発見する。
-        URL は正規化し、シードの origin に限定して重複を除く。取得は本文取得と同じ検証済みリーダー
-        （非公開アドレス拒否・robots.txt 遵守）を使い、limiter の対象。
+      summary: List the URLs of a site (extension not present upstream)
+      description: >
+        Discovery order: the Sitemap declarations of robots.txt → nested sitemap
+        indexes →
+
+        the seed page's links when enabled and no sitemap URLs were found.
+
+        URLs are normalized and limited to the seed's origin with
+
+        duplicates removed. Fetching uses the same verified reader as page
+        fetches
+
+        (private-address denial, robots.txt compliance) and is subject to the
+        limiter.
       parameters:
-        - { name: url, in: query, required: true, schema: { type: string }, description: 起点 URL（絶対 http(s)） }
-        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 5000 }, description: 返す URL の上限（既定 5000） }
+        - name: url
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Seed URL (absolute http(s))
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 5000
+          description: Upper bound on returned URLs (default 5000)
+        - name: include_seed_links
+          in: query
+          schema:
+            type: boolean
+            default: true
+          description: Fall back to links on the seed page when no sitemap URLs are found.
       responses:
         '200':
-          description: 発見した URL
+          description: Discovered URLs
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/MapReport' }
+              schema:
+                $ref: '#/components/schemas/MapReport'
         '400':
-          description: url 欠落・不正
+          description: url missing or invalid
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
-        '429': { description: limiter }
-        '502': { description: "予期しない取得層の失敗（robots.txt・sitemap・シードの個別失敗は 200 の `errors[]` に入る）" }
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Limiter
+        '502':
+          description: >-
+            Unexpected fetch-layer failure (individual robots.txt/sitemap/seed
+            failures land in the 200 `errors[]`)
+        '503':
+          description: >-
+            The extract/map concurrency limit is reached ("the server is too
+            busy")
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /extract:
     get:
       operationId: getExtract
-      summary: ページからの構造化抽出（上流にない拡張）
-      description: |
-        JSON-LD・定義リスト・表のすべてからレコードを集めて返す（各レコードの `source` で形式を判別できる）。
-        どれも無ければ `document` レコードにフォールバックする。
-        各レコードは由来（source と path）を持つ。値はページにあるものだけで、推測はしない。
+      summary: Structured extraction from a page (extension not present upstream)
+      description: >
+        Records are collected from JSON-LD, definition lists and tables — all of
+        them (each
+
+        record's `source` tells the format apart). When none exist, a `document`
+        record is
+
+        the fallback.
+
+        Every record carries its origin (`source` and `path`). Values are only
+        what the page
+
+        states; nothing is inferred.
       parameters:
-        - { name: url, in: query, required: true, schema: { type: string }, description: 対象 URL（絶対 http(s)） }
-        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200 }, description: 返すレコードの上限（既定 200） }
-        - { name: accept_language, in: query, schema: { type: string }, description: 上流取得時の Accept-Language。不正な値は 400 }
+        - name: url
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Target URL (absolute http(s))
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+          description: Upper bound on returned records (default 200)
+        - name: accept_language
+          in: query
+          schema:
+            type: string
+          description: Accept-Language for the upstream fetch. An invalid value is a 400
       responses:
         '200':
-          description: 抽出したレコード
+          description: Extracted records
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/ExtractReport' }
+              schema:
+                $ref: '#/components/schemas/ExtractReport'
         '400':
-          description: url 欠落・不正
-        '429': { description: limiter }
-        '502': { description: 取得失敗 }
+          description: url missing or invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Limiter
+        '502':
+          description: Fetch failure
+        '503':
+          description: The extract concurrency limit is reached ("the server is too busy")
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /scrape:
     get:
       operationId: getScrape
-      summary: 1 ページの取得結果（上流にない拡張）
-      description: |
-        ページを 1 回だけ取得し、指定した形式で返す: `markdown`（見出し・リンク・
-        リスト・コード・引用・表の構造を保持した Markdown）、`links`（同一 origin の
-        リンク）、`records`（構造化レコード）、`raw`（取得本文）、`chunks`（Markdown の
-        意味的な分割）。
-        `title`/`description`/`canonical`/`language` メタデータも常に返す。
-        相対リンクは最終配信 URL またはページ宣言の `<base href>` で解決する。
-        PDF は `markdown` に抽出テキストを返す（markup 由来のフィールドは空）。
-        検証済みリーダー（非公開アドレス拒否・robots.txt 遵守）を使い、limiter の対象。
+      summary: Fetch one page (extension not present upstream)
+      description: >
+        Fetches a page once and returns it in the requested formats: `markdown`
+        (Markdown
+
+        preserving headings, links, lists, code, quotes and tables), `links`
+        (same-origin
+
+        links), `records` (structured records), `raw` (the fetched body),
+        `chunks` (semantic
+
+        split of the Markdown).
+
+        `title`/`description`/`canonical`/`language` metadata is always
+        returned.
+
+        Relative links are resolved against the final delivered URL or the
+        page's declared
+
+        `<base href>`.
+
+        PDF pages return the extracted text as `markdown` (markup-derived fields
+        are empty).
+
+        Uses the verified reader (private-address denial, robots.txt compliance)
+        and is
+
+        subject to the limiter.
       parameters:
-        - { name: url, in: query, required: true, schema: { type: string }, description: 対象 URL（絶対 http(s)） }
-        - { name: formats, in: query, schema: { type: string }, description: "カンマ区切り（markdown,links,records,raw,chunks）。既定 markdown。未知の名前は 400。" }
-        - { name: max_chars, in: query, schema: { type: integer, minimum: 1, maximum: 20000 }, description: markdown/raw の文字数上限（既定 4000） }
-        - { name: include_fingerprint, in: query, schema: { type: string }, description: 本文の content fingerprint（16 桁 hex）を返す。0/false/no/off 以外で有効 }
-        - { name: accept_language, in: query, schema: { type: string }, description: 上流取得時の Accept-Language（例 ja,en;q=0.8）。不正な値は 400 }
-        - { name: if_modified_since, in: query, schema: { type: string, maxLength: 256 }, description: 条件付き再取得の If-Modified-Since。304 は status not_modified }
-        - { name: if_none_match, in: query, schema: { type: string, maxLength: 256 }, description: 条件付き再取得の If-None-Match（前回の etag）。304 は status not_modified }
-        - { name: chunk_tokens, in: query, schema: { type: integer, minimum: 64, maximum: 4096 }, description: "chunks の 1 区切りの目標トークン数（既定 512）。範囲外は丸める" }
-        - { name: chunk_overlap, in: query, schema: { type: integer, minimum: 0, maximum: 512 }, description: "隣り合う chunks で重ねるトークン数（既定 64）。範囲外は丸める" }
+        - name: url
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Target URL (absolute http(s))
+        - name: formats
+          in: query
+          schema:
+            type: string
+          description: >-
+            Comma-separated (markdown,links,records,raw,chunks). Default
+            markdown. An unknown name is a 400.
+        - name: max_chars
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 20000
+          description: Character limit for markdown/raw (default 4000)
+        - name: include_fingerprint
+          in: query
+          schema:
+            type: string
+          description: >-
+            Return the content fingerprint (16 hex digits) of the body. Enabled
+            by anything but 0/false/no/off
+        - name: accept_language
+          in: query
+          schema:
+            type: string
+          description: >-
+            Accept-Language for the upstream fetch (e.g. ja,en;q=0.8). An
+            invalid value is a 400
+        - name: if_modified_since
+          in: query
+          schema:
+            type: string
+            maxLength: 256
+          description: >-
+            If-Modified-Since for a conditional re-fetch. A 304 answers status
+            not_modified
+        - name: if_none_match
+          in: query
+          schema:
+            type: string
+            maxLength: 256
+          description: >-
+            If-None-Match (the etag of the previous response) for a conditional
+            re-fetch. A 304 answers status not_modified
+        - name: chunk_tokens
+          in: query
+          schema:
+            type: integer
+            minimum: 64
+            maximum: 4096
+          description: >-
+            Target token count of one chunk (default 512). Out-of-range values
+            are clamped
+        - name: chunk_overlap
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 512
+          description: >-
+            Tokens shared between adjacent chunks (default 64). Out-of-range
+            values are clamped
         - $ref: '#/components/parameters/Tokenizer'
         - $ref: '#/components/parameters/MaxTokens'
       responses:
         '200':
-          description: 取得結果（要求した形式のフィールドのみ返る）
+          description: Fetch result (only the requested format fields are returned)
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/ScrapeResult' }
+              schema:
+                $ref: '#/components/schemas/ScrapeResult'
         '400':
-          description: url 欠落・不正、formats の未知の名前、tokenizer/max_tokens 不正
+          description: >-
+            url missing or invalid, unknown formats name, bad
+            tokenizer/max_tokens
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
-        '429': { description: limiter }
-        '502': { description: 取得失敗 }
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Limiter
+        '502':
+          description: Fetch failure
     post:
       operationId: postScrape
-      summary: 複数ページの一括取得
-      description: |
-        `urls`（16 件まで）を同時 4 件・全体 60 秒の期限で取得する。
-        同一 URL の重複エントリは 1 回の取得を共有し、結果は要求順に複製される。
-        1 件の失敗はその URL の `status: "error"` に留まり、バッチ全体は失敗しない。
+      summary: Batch fetch of several pages
+      description: >
+        Fetches `urls` (up to 16) with a concurrency of 4 and an overall
+        deadline of 60
+
+        seconds. Duplicate entries for the same URL share one fetch and the
+        results are
+
+        duplicated in request order.
+
+        A single failure only marks that URL `status: "error"`; the batch does
+        not fail.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [urls]
+              required:
+                - urls
               properties:
                 urls:
                   type: array
                   minItems: 1
                   maxItems: 16
-                  items: { type: string }
+                  items:
+                    type: string
                 formats:
                   type: array
-                  items: { type: string, enum: [markdown, links, records, raw, chunks] }
-                max_chars: { type: integer, minimum: 1, maximum: 20000 }
-                include_fingerprint: { type: boolean }
-                accept_language: { type: string, description: 上流取得時の Accept-Language }
-                if_modified_since: { type: string, maxLength: 256, description: 全 URL への If-Modified-Since }
-                if_none_match: { type: string, maxLength: 256, description: 全 URL への If-None-Match }
-                chunk_tokens: { type: integer, minimum: 64, maximum: 4096, description: 範囲外は丸める }
-                chunk_overlap: { type: integer, minimum: 0, maximum: 512, description: 範囲外は丸める }
-                tokenizer: { type: string, enum: [cl100k_base, o200k_base] }
-                max_tokens: { type: integer, minimum: 256, maximum: 64000, description: バッチ全体の JSON のトークン上限 }
+                  items:
+                    type: string
+                    enum:
+                      - markdown
+                      - links
+                      - records
+                      - raw
+                      - chunks
+                max_chars:
+                  type: integer
+                  minimum: 1
+                  maximum: 20000
+                include_fingerprint:
+                  type: boolean
+                accept_language:
+                  type: string
+                  description: Accept-Language for the upstream fetch
+                if_modified_since:
+                  type: string
+                  maxLength: 256
+                  description: If-Modified-Since sent for every URL
+                if_none_match:
+                  type: string
+                  maxLength: 256
+                  description: If-None-Match sent for every URL
+                chunk_tokens:
+                  type: integer
+                  minimum: 64
+                  maximum: 4096
+                  description: Out-of-range values are clamped
+                chunk_overlap:
+                  type: integer
+                  minimum: 0
+                  maximum: 512
+                  description: Out-of-range values are clamped
+                tokenizer:
+                  type: string
+                  enum:
+                    - cl100k_base
+                    - o200k_base
+                max_tokens:
+                  type: integer
+                  minimum: 256
+                  maximum: 64000
+                  description: Token limit of the whole batch JSON
       responses:
         '200':
-          description: URL ごとの結果（要求順）
+          description: Per-URL results (in request order)
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/ScrapeBatchReport' }
+              schema:
+                $ref: '#/components/schemas/ScrapeBatchReport'
         '400':
-          description: urls 空・16 件超過、formats の未知の名前、tokenizer/max_tokens 不正、フィールドの型違い
+          description: >-
+            urls empty or over 16, unknown formats name, bad
+            tokenizer/max_tokens, wrong field types
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
-        '429': { description: limiter }
+              schema:
+                $ref: '#/components/schemas/Error'
+        '408':
+          description: Request body read timed out
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: Request body exceeds 64 KiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '415':
+          description: Expected application/json
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /crawl:
     get:
       operationId: getCrawl
-      summary: サイト内クロール（上流にない拡張）
-      description: |
-        シードから同一 origin のリンクを幅優先で辿り、各ページの構造化 Markdown・
-        title・fingerprint を返す。ページ数・深さ・全体 90 秒で打ち切る。
-        robots.txt（Crawl-delay 含む）と meta / X-Robots-Tag の nofollow を尊重し、
-        失敗したページは `status: "error"` に留まる。PDF は抽出テキストを返す
-        リーフで、フロンティアは広げない。
-        各ページの `url` は最終配信 URL（リダイレクト後）。シードの http→https
-        リダイレクトは origin 変更として失敗する（`/scrape` では追従する）。
+      summary: Breadth-first crawl within a site (extension not present upstream)
+      description: >
+        Follows same-origin links breadth-first from the seed and returns each
+        page's
+
+        structured Markdown, title and fingerprint. Cut off by page count, depth
+        and an
+
+        overall 90-second deadline.
+
+        robots.txt (including Crawl-delay) and the nofollow of meta /
+        X-Robots-Tag are
+
+        respected; failed pages stay `status: "error"`. PDF pages are leaves
+        that return
+
+        extracted text and do not expand the frontier.
+
+        Each page's `url` is the final delivered URL (after redirects). An
+        http→https
+
+        redirect of the seed counts as an origin change and fails (`/scrape`
+        follows it).
       parameters:
-        - { name: url, in: query, required: true, schema: { type: string }, description: シード URL（絶対 http(s)） }
-        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50 }, description: 取得するページ数の上限（既定 10） }
-        - { name: depth, in: query, schema: { type: integer, minimum: 0, maximum: 3 }, description: シードから辿るリンク段数（既定 1、0 はシードのみ） }
-        - { name: include_paths, in: query, schema: { type: string }, description: "カンマ区切り regex（8 件まで）。候補と実配信 URL の path+query に適用。カンマを含む量指定子 {m,n} は書けない" }
-        - { name: exclude_paths, in: query, schema: { type: string }, description: "同上。include より優先。リダイレクト先にも適用される" }
-        - { name: include_links, in: query, schema: { type: string }, description: "各ページの同一 origin リンク一覧も返す。0/false/no/off 以外で有効" }
-        - { name: include_records, in: query, schema: { type: string }, description: "各ページの構造化レコード（JSON-LD/表/定義リスト、1ページ最大8件）も返す。0/false/no/off 以外で有効" }
-        - { name: include_chunks, in: query, schema: { type: string }, description: "各ページの Markdown を chunks（512 トークン目安、64 トークン重複）でも返す。0/false/no/off 以外で有効" }
-        - { name: include_sitemap, in: query, schema: { type: string }, description: "サイトの sitemap が宣言する URL（リンクで辿れない孤立ページ）も depth=1 候補として取得。0/false/no/off 以外で有効" }
-        - { name: max_chars, in: query, schema: { type: integer, minimum: 1, maximum: 20000 }, description: ページごとの文字数上限（既定 4000） }
-        - { name: accept_language, in: query, schema: { type: string }, description: 全ページ取得時の Accept-Language。不正な値は 400 }
+        - name: url
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Seed URL (absolute http(s))
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+          description: Upper bound on fetched pages (default 10)
+        - name: depth
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 3
+          description: Link levels to follow from the seed (default 1, 0 is the seed only)
+        - name: include_paths
+          in: query
+          schema:
+            type: string
+          description: >-
+            Comma-separated regexes (up to 8) applied to the path+query of
+            candidates and delivered URLs. Quantifiers with a comma {m,n} cannot
+            be written
+        - name: exclude_paths
+          in: query
+          schema:
+            type: string
+          description: >-
+            Same as include_paths. exclude wins. Also applied to redirect
+            targets
+        - name: include_links
+          in: query
+          schema:
+            type: string
+          description: >-
+            Also return each page's same-origin link list. Enabled by anything
+            but 0/false/no/off
+        - name: include_records
+          in: query
+          schema:
+            type: string
+          description: >-
+            Also return each page's structured records
+            (JSON-LD/tables/definition lists, max 8 per page). Enabled by
+            anything but 0/false/no/off
+        - name: include_chunks
+          in: query
+          schema:
+            type: string
+          description: >-
+            Also return each page's Markdown as chunks (~512 tokens, 64
+            overlapping). Enabled by anything but 0/false/no/off
+        - name: include_sitemap
+          in: query
+          schema:
+            type: string
+          description: >-
+            Also fetch the URLs the site's sitemaps declare as depth=1
+            candidates (isolated pages unreachable by links). Enabled by
+            anything but 0/false/no/off
+        - name: max_chars
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 20000
+          description: Per-page character limit (default 4000)
+        - name: accept_language
+          in: query
+          schema:
+            type: string
+          description: Accept-Language for all page fetches. An invalid value is a 400
         - $ref: '#/components/parameters/Tokenizer'
         - $ref: '#/components/parameters/MaxTokens'
       responses:
         '200':
-          description: "ページごとの結果と集計（期限到達時は truncated: true）"
+          description: >-
+            Per-page results and aggregates (truncated: true when the deadline
+            hit)
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/CrawlReport' }
+              schema:
+                $ref: '#/components/schemas/CrawlReport'
         '400':
-          description: url 欠落・不正、include/exclude_paths の regex 不正、tokenizer/max_tokens 不正
+          description: >-
+            url missing or invalid, bad include/exclude_paths regex, bad
+            tokenizer/max_tokens
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
-        '429': { description: limiter }
-        '502': { description: シードの取得失敗 }
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Limiter
+        '502':
+          description: The seed could not be fetched
   /research:
     get:
       operationId: getResearch
-      summary: 深掘り調査（上流にない拡張）
-      description: |
-        サブクエリ計画 → 検索 → 本文取得 →（LLM 設定時）引用付きレポート。
-        全体期限 research.deadline（既定 120 秒）、同時実行 research.max_concurrency（既定 2）。
-        予算を使い切っても、それまでに集めた内容を 200 で返す。
-        逐次返却では `stage`・`query`・`source`・`evidence`・`warning` のイベントを送り、
-        最後の `done` が `report` にレポート全体を持つ。`Accept: text/event-stream` または
-        `application/x-ndjson` でも有効になる。
+      summary: Deep research (extension not present upstream)
+      description: >
+        Sub-query planning → search → page reads → (with an LLM configured) a
+        cited report.
+
+        Overall deadline research.deadline (default 120 s), concurrency
+
+        research.max_concurrency (default 2).
+
+        Even when the budget runs out, what was gathered is returned with 200.
+
+        When streaming, `stage`/`query`/`source`/`evidence`/`warning` events are
+        sent and
+
+        the final `done` event carries the whole report in `report`. Also
+        enabled by
+
+        `Accept: text/event-stream` or `application/x-ndjson`.
       parameters:
         - $ref: '#/components/parameters/Q'
-        - { name: max_queries, in: query, schema: { type: integer, minimum: 1, maximum: 10 } }
-        - { name: max_sources, in: query, schema: { type: integer, minimum: 1, maximum: 50 } }
-        - { name: depth, in: query, schema: { type: integer, minimum: 1, maximum: 3 }, description: "1（既定）は検索と本文取得、2 は構造化抽出と追加検索、3 はサイトマップと関連ページ。範囲外は 400" }
-        - { name: timeout_secs, in: query, schema: { type: integer, minimum: 1 }, description: 全体の期限（秒）。research.deadline が上限 }
-        - { name: max_requests, in: query, schema: { type: integer, minimum: 1, maximum: 60 }, description: 検索・ページ取得・サイトマップ・LLM 呼び出しの合計回数。範囲外は丸める }
+        - name: max_queries
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 10
+        - name: max_sources
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+        - name: depth
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 3
+          description: >-
+            1 (default) searches and reads pages, 2 adds structured extraction
+            and follow-up searches, 3 adds site maps and related pages. Out of
+            range is a 400
+        - name: timeout_secs
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+          description: Overall deadline in seconds. research.deadline is the upper bound
+        - name: max_requests
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 60
+          description: >-
+            Total number of searches, page fetches, sitemap reads and LLM calls.
+            Out-of-range values are clamped
         - $ref: '#/components/parameters/Tokenizer'
         - $ref: '#/components/parameters/MaxTokens'
-        - { name: include_evidence, in: query, schema: { type: string }, description: "根拠（evidence）を返す。既定は depth 2 以上で有効。0/false/no/off で無効" }
-        - { name: stream, in: query, schema: { type: string }, description: "途中経過を逐次返す。0/false/no/off 以外で有効。形式の既定は sse" }
-        - { name: stream_format, in: query, schema: { type: string, enum: [sse, ndjson] }, description: 指定すると stream も有効になる。未知の値は 400 }
+        - name: include_evidence
+          in: query
+          schema:
+            type: string
+          description: >-
+            Return the evidence bundle. Enabled by default at depth 2 and up.
+            0/false/no/off disables
+        - name: stream
+          in: query
+          schema:
+            type: string
+          description: >-
+            Return progress events as they happen. Enabled by anything but
+            0/false/no/off. Default format is sse
+        - name: stream_format
+          in: query
+          schema:
+            type: string
+            enum:
+              - sse
+              - ndjson
+          description: Setting it also enables stream. An unknown value is a 400
       responses:
         '200':
-          description: 調査レポート。予算を使い切ったときは `status` が partial になる
+          description: Research report. When the budget ran out, `status` is partial
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/ResearchReport' }
+              schema:
+                $ref: '#/components/schemas/ResearchReport'
             text/event-stream:
-              schema: { type: string, description: "1 イベント 1 フレーム。`event:` は `type` と同じ" }
+              schema:
+                type: string
+                description: One event per frame. `event:` mirrors `type`
             application/x-ndjson:
-              schema: { type: string, description: 1 行 1 イベント }
+              schema:
+                type: string
+                description: One event per line
         '400':
-          description: q が空・過長、depth/max_tokens/tokenizer/stream_format 不正
+          description: q empty or too long, bad depth/max_tokens/tokenizer/stream_format
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema:
+                $ref: '#/components/schemas/Error'
         '429':
-          description: limiter または同時実行超過
+          description: Limiter or too many concurrent research runs
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema:
+                $ref: '#/components/schemas/Error'
         '504':
-          description: 何も集まらないうちに期限を超えた
+          description: The deadline hit before anything was gathered
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema:
+                $ref: '#/components/schemas/Error'
     post:
       operationId: postResearch
-      summary: 深掘り調査（JSON ボディ）
-      description: GET と同じ調査。検索語を `queries` で直接渡せる。
+      summary: Deep research (JSON body)
+      description: >-
+        The same research as GET. Search terms can be passed directly as
+        `queries`.
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/ResearchRequest' }
+            schema:
+              $ref: '#/components/schemas/ResearchRequest'
       responses:
         '200':
-          description: 調査レポート。予算を使い切ったときは `status` が partial になる
+          description: Research report. When the budget ran out, `status` is partial
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/ResearchReport' }
+              schema:
+                $ref: '#/components/schemas/ResearchReport'
             text/event-stream:
-              schema: { type: string, description: "1 イベント 1 フレーム。`event:` は `type` と同じ" }
+              schema:
+                type: string
+                description: One event per frame. `event:` mirrors `type`
             application/x-ndjson:
-              schema: { type: string, description: 1 行 1 イベント }
+              schema:
+                type: string
+                description: One event per line
         '400':
-          description: question が空・過長、depth/max_tokens/tokenizer 不正、フィールドの型違い
+          description: >-
+            question empty or too long, bad depth/max_tokens/tokenizer, wrong
+            field types
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema:
+                $ref: '#/components/schemas/Error'
+        '408':
+          description: Request body read timed out
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: Request body exceeds 64 KiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '415':
+          description: Expected application/json
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '429':
-          description: limiter または同時実行超過
+          description: Limiter or too many concurrent research runs
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema:
+                $ref: '#/components/schemas/Error'
         '504':
-          description: 何も集まらないうちに期限を超えた
+          description: The deadline hit before anything was gathered
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema:
+                $ref: '#/components/schemas/Error'
   /healthz:
     get:
       operationId: getHealthz
-      summary: プロセスの生存確認
+      summary: Process liveness
       responses:
         '200':
-          description: 常に "OK"（上流の可用性は示さない）
+          description: Always "OK" (does not indicate upstream availability)
           content:
             text/plain:
-              schema: { type: string }
+              schema:
+                type: string
   /readyz:
     get:
       operationId: getReadyz
-      summary: 検索可能性の確認
-      description: |
-        有効な外部エンジンか開いているローカル索引があれば 200。
-        `local_only` では開いているローカル索引が必須で、無ければ 503。外部への問い合わせはしない。
+      summary: Searchability check
+      description: >
+        200 when at least one enabled external engine or an open local index
+        exists.
+
+        With `local_only`, an open local index is required and 503 is answered
+        without it.
+
+        No external probing happens. The JSON body includes `engine_status` for
+        each configured engine; a suspended engine or an open circuit does not
+        by itself change 200 into 503.
       responses:
         '200':
-          description: 検索できる構成
+          description: A searchable configuration
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Readiness' }
+              schema:
+                $ref: '#/components/schemas/Readiness'
         '503':
-          description: 検索元が無い
+          description: No source to search
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Readiness' }
+              schema:
+                $ref: '#/components/schemas/Readiness'
   /config:
     get:
       operationId: getConfig
-      summary: 公開設定と有効なエンジン一覧
+      summary: Public settings and the list of enabled engines
       responses:
         '200':
-          description: JSON
+          description: Instance configuration used by clients
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Config'
   /stats:
     get:
       operationId: getStats
-      summary: 実行統計（HTML）
+      summary: Runtime statistics (HTML)
       responses:
-        '200': { description: 統計ページ }
+        '200':
+          description: The stats page
   /stats/errors:
     get:
       operationId: getStatsErrors
-      summary: エンジン状態とエラー統計（JSON）
-      description: "`/stats` に表示するものと同じエンジン状態を機械可読な配列で返す。休止、空結果による待機、サーキットブレーカーの状態を監視や運用スクリプトから読める。"
+      summary: Engine states and error statistics (JSON)
+      description: >-
+        The same engine states shown on `/stats`, as a machine-readable array.
+        Suspension, empty-result rests and circuit-breaker state can be read by
+        monitoring and ops scripts.
       responses:
         '200':
-          description: 全設定エンジンの状態
+          description: State of every configured engine
           content:
             application/json:
               schema:
                 type: array
-                items: { $ref: '#/components/schemas/EngineSnapshot' }
+                items:
+                  $ref: '#/components/schemas/EngineSnapshot'
+  /metrics:
+    get:
+      operationId: getMetrics
+      summary: OpenMetrics exposition
+      description: >-
+        Prometheus/OpenMetrics text of the engine and request metrics (upstream
+        `searxng_engines_*`). Disabled with `general.enable_metrics = false`,
+        which answers 404.
+      responses:
+        '200':
+          description: OpenMetrics text
+          content:
+            application/openmetrics-text; version=1.0.0; charset=utf-8:
+              schema:
+                type: string
+        '404':
+          description: Metrics are disabled in the settings
+  /mcp:
+    get:
+      operationId: getMcp
+      summary: MCP server-to-client event stream
+      description: >
+        Opens the standalone server-sent event stream of a session. The stream
+        stays open
+
+        until the session ends. Send `Last-Event-ID` to resume a stream.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: Mcp-Session-Id
+          in: header
+          required: true
+          schema:
+            type: string
+        - name: Last-Event-ID
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Event stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: One JSON-RPC message per SSE frame
+        '400':
+          description: Missing Mcp-Session-Id
+        '401':
+          $ref: '#/components/responses/McpUnauthorized'
+        '403':
+          $ref: '#/components/responses/McpForbidden'
+        '404':
+          description: Unknown or terminated session
+        '406':
+          description: Accept must list text/event-stream
+        '429':
+          $ref: '#/components/responses/McpRateLimited'
+    post:
+      operationId: postMcp
+      summary: MCP Streamable HTTP transport
+      description: >
+        Model Context Protocol over Streamable HTTP (JSON-RPC 2.0). The route is
+        mounted
+
+        only when `mcp.http = true` in the settings. `initialize` answers with
+        an
+
+        `Mcp-Session-Id` header that every later request of that session must
+        replay.
+
+        Responses are `application/json` or `text/event-stream`; notifications
+        answer 202
+
+        with an empty body.
+
+        Methods other than GET, POST and DELETE answer 405 with `Allow: GET,
+        POST, DELETE`.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: Mcp-Session-Id
+          in: header
+          required: false
+          schema:
+            type: string
+          description: Omitted only on initialize.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: One JSON-RPC 2.0 request or notification.
+      responses:
+        '200':
+          description: JSON-RPC response (JSON or SSE framed)
+          headers:
+            Mcp-Session-Id:
+              schema:
+                type: string
+              description: Sent on the initialize response.
+          content:
+            application/json:
+              schema:
+                type: object
+            text/event-stream:
+              schema:
+                type: string
+                description: One JSON-RPC message per SSE frame
+        '202':
+          description: Notification accepted; no body
+        '400':
+          description: Malformed JSON, or a non-initialize request without Mcp-Session-Id
+        '401':
+          $ref: '#/components/responses/McpUnauthorized'
+        '403':
+          $ref: '#/components/responses/McpForbidden'
+        '404':
+          description: Unknown or terminated session
+        '406':
+          description: Accept must list both application/json and text/event-stream
+        '408':
+          description: Request body read timed out
+          content:
+            text/plain:
+              schema:
+                type: string
+        '415':
+          description: Content-Type must be application/json
+        '429':
+          $ref: '#/components/responses/McpRateLimited'
+    delete:
+      operationId: deleteMcp
+      summary: Terminate an MCP session
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: Mcp-Session-Id
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        '202':
+          description: Session terminated; also answered for an unknown session
+        '400':
+          description: Missing Mcp-Session-Id
+        '401':
+          $ref: '#/components/responses/McpUnauthorized'
+        '403':
+          $ref: '#/components/responses/McpForbidden'
+        '429':
+          $ref: '#/components/responses/McpRateLimited'

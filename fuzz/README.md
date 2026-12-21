@@ -12,6 +12,7 @@
 | `xpath_subset` | `src/engine/xpath.rs` `XPath::parse` | エンジン定義と事業者設定の式 |
 | `robots_txt` | `src/robots.rs` `Robots::from_response` | 取得先サイトの robots.txt |
 | `sitemap` | `src/crawl.rs` `sitemap_locations` | 取得先サイトの sitemap |
+| `xml_tree` | `src/engine/xml.rs` `parse` | XML / RSS を返す事業者の応答 |
 | `proxy_signature` | `src/web/image_proxy.rs` `is_valid` / `is_public_url` | `/image_proxy` の `url` と `h` |
 
 `resp_reply` だけは形が違う。`Connection` は非公開でソケットからしか読めないため、
@@ -24,7 +25,7 @@
 cargo build --manifest-path fuzz/Cargo.toml
 ```
 
-確認済み: rustc 1.100.0 / cargo 1.100.0（stable）で 6 target すべてビルドできる。
+確認済み: rustc 1.100.1（stable）で 7 target すべてビルドできる。
 `fuzz/Cargo.toml` は `[workspace]` を持つ独立クレートなので、リポジトリ直下の
 `cargo build` / `cargo test` / `cargo clippy` はこれらを巻き込まない。
 `db-engines` feature だけは有効にしてある（RESP のパーサーがその feature 配下にあるため）。
@@ -47,7 +48,7 @@ coverage 誘導の fuzzing には cargo-fuzz（nightly の SanitizerCoverage）�
 
 `resp_reply` が、応答の告知したバルク長をそのまま確保する箇所を検出した。
 
-```
+```text
 $ printf '$999999999999\r\n' > /tmp/oom/seed
 $ ./target/debug/resp_reply -runs=1 /tmp/oom
 ...
@@ -60,8 +61,8 @@ SUMMARY: libFuzzer: deadly signal
 解析不能な値・負値・上限超過（64 MiB）を読み込み前にエラーにし、配列の入れ子は
 `MAX_REPLY_DEPTH` で打ち切る。回帰テストは次の 4 本。
 
-```
-$ cargo test --lib -- resp_lengths_are_bounded \
+```sh
+cargo test --lib -- resp_lengths_are_bounded \
     an_oversized_bulk_header_fails_the_read \
     a_deeply_nested_reply_fails \
     an_oversized_bulk_header_fails_the_search
@@ -69,16 +70,16 @@ $ cargo test --lib -- resp_lengths_are_bounded \
 
 ### 修正後も同じ入力で落ちないことの確認（任意）
 
-```
-$ printf '$999999999999\r\n' > /tmp/oom/seed
-$ ./fuzz/target/debug/resp_reply -runs=1 /tmp/oom   # 落ちずに終わる
+```sh
+printf '$999999999999\r\n' > ./oom-repro/seed
+./fuzz/target/debug/resp_reply -runs=1 ./oom-repro   # 落ちずに終わる
 ```
 
 fuzz 側のバイナリはパッチ適用前の seed をそのまま再実行できるので、回帰の確認に使える。
 
 ## コーパス
 
-```
+```text
 fuzz/corpus/<target>/    # 実行時に育つ。コミットしない（.gitignore 済み）
 fuzz/artifacts/          # クラッシュの再現入力。再現したら中身を確認して削除する
 ```

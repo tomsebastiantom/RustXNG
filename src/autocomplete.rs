@@ -18,7 +18,7 @@ pub async fn suggest(
     query: &str,
     locale: &str,
 ) -> Vec<String> {
-    let (url, is_json) = match backend {
+    let url = match backend {
         "wikipedia" => {
             let language = locale_language(locale);
             let language = if language == "all" {
@@ -26,31 +26,21 @@ pub async fn suggest(
             } else {
                 language
             };
-            (
-                format!(
-                    "https://{language}.wikipedia.org/w/api.php?action=opensearch&limit=10&format=json&search={}",
-                    crate::engine::util::encode(query)
-                ),
-                true,
+            format!(
+                "https://{language}.wikipedia.org/w/api.php?action=opensearch&limit=10&format=json&search={}",
+                crate::engine::util::encode(query)
             )
         }
-        "mwmbl" => (
-            format!(
-                "https://api.mwmbl.org/api/v1/search/?s={}",
-                crate::engine::util::encode(query)
-            ),
-            true,
+        "mwmbl" => format!(
+            "https://api.mwmbl.org/api/v1/search/?s={}",
+            crate::engine::util::encode(query)
         ),
         // duckduckgo is the default backend
-        _ => (
-            format!(
-                "https://duckduckgo.com/ac/?type=list&q={}",
-                crate::engine::util::encode(query)
-            ),
-            true,
+        _ => format!(
+            "https://duckduckgo.com/ac/?type=list&q={}",
+            crate::engine::util::encode(query)
         ),
     };
-    let _ = is_json;
     let request = EngineRequest::get(url).header("Accept", "application/json");
     let timeout = std::time::Duration::from_secs_f64(settings.search.timeout_limit.clamp(1.0, 3.0));
     match network.fetch(request, timeout, None, None).await {

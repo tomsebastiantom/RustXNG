@@ -1,0 +1,14 @@
+# Evict at most one pod at a time. `minAvailable: 1` would block node drains
+# while the Deployment runs a single replica.
+
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: rustxng
+  labels:
+    app: rustxng
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: rustxng

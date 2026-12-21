@@ -59,9 +59,10 @@ ADR 形式。各決定に「理由」「代替案」「影響」を付ける。�
 
 ## D25: media プロキシは html バケットで数える
 
-- 決定: `/image_proxy`・`/favicon_proxy`・`/autocompleter` は limiter の html バケットを使う（`/research` は JSON のまま）。
+- 決定: `/image_proxy`・`/autocompleter` は limiter の html バケットを使う（`/research` は JSON のまま）。
 - 理由: 上流は `format != html` のときだけ API_WINDOW を加算する。ページ表示の favicon で API 枠を食うのは上流不一致。
 - 影響: API 予算が検索 API 専用になる。burst/long は全リクエスト共通のまま。
+- 追記: 同じく画像を中継していた `/favicon_proxy` は、後に未使用のため削除した。
 
 ## D21: engine 例外は「有効な engine の base_url と search_url のホスト」に限る
 
@@ -179,6 +180,19 @@ ADR 形式。各決定に「理由」「代替案」「影響」を付ける。�
   `/healthz` はプロセスの生存だけを示す。
 - 代替案: `/healthz` に状態を含める（SearXNG 互換の単純な 200 を壊す）。
 - 影響: 監視は `/healthz`（生存）と `/readyz`（構成）を分けて使う。どちらも上流の可用性は保証しない。
+
+## D26: `/readyz` にエンジン別ステータスを足し、200/503 の意味は変えない
+
+- 決定: `/readyz` と `--check-config` の JSON に `engine_status` を追加する。各要素は
+  `engine`、`available`、`suspended`、`resting`、`circuit`。`ready` と HTTP ステータスは
+  従来どおり「検索元が構成されているか」だけで決める。
+- 理由: 構成は足りていても、休止やサーキット開放で今は使えないエンジンがある。Kubernetes
+  の readiness probe はステータスコードだけを見るため、実行時の不調で 503 にすると
+  一時的な上流障害でインスタンスが Service から外れる。
+- 代替案: 全エンジンが使えないとき 503 にする（probe がフラップする）。`/stats/errors` の
+  全フィールドを載せる（`/readyz` は公開なので要求カウンタまで出す必要がない）。
+- 影響: 応答は後方互換の追加フィールド。詳細な失敗率と残り時間は `/stats/errors` と
+  `/metrics` に残す。外部プロバイダーへは引き続き問い合わせない。
 
 ## D8: 台帳チェックに 365 日の失効を入れる
 

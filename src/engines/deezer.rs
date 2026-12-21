@@ -99,10 +99,6 @@ impl Engine for Deezer {
     }
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 /// Deezer still hands out plain http links; upstream upgrades them.
 fn https_url(url: &str) -> String {
     match url.strip_prefix("http://") {

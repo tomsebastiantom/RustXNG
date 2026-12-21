@@ -6,15 +6,16 @@
 // engine-id: pubmed
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use crate::engine::util::ResultBuilder;
 use crate::engine::{
     Engine, EngineDefaults, EngineError, EngineItem, EngineMeta, EngineRequest, EngineResponse,
 };
+use crate::network::Network;
 use crate::query::Query;
-use crate::settings::EngineConfig;
+use crate::settings::{EngineConfig, Settings};
 
 const DEFAULTS: EngineDefaults = EngineDefaults {
     categories: &["science", "scientific publications"],
@@ -30,6 +31,13 @@ const DEFAULTS: EngineDefaults = EngineDefaults {
 const EUTILS: &str = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils";
 const PUBMED_URL: &str = "https://www.ncbi.nlm.nih.gov/pubmed/";
 const PAGE_SIZE: u32 = 10;
+
+static TRANSPORT: LazyLock<Result<Network, String>> = LazyLock::new(|| {
+    let mut settings = Settings::default();
+    // NCBI allows at most three requests per second without an API key.
+    settings.outgoing.host_spacing_ms = 334;
+    Network::from_settings(&settings).map_err(|error| error.to_string())
+});
 
 /// PubMed biomedical literature search.
 pub struct PubMed {
@@ -77,29 +85,34 @@ impl Engine for PubMed {
     }
 
     fn search_offline(&self, query: &Query, pageno: u32) -> Result<Vec<EngineItem>, EngineError> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| EngineError::Message(format!("pubmed: runtime: {error}")))?;
+        let transport = TRANSPORT
+            .as_ref()
+            .map_err(|error| EngineError::Message(error.clone()))?;
         let timeout = self.meta.timeout.max(Duration::from_secs(2));
         let esearch = self.esearch_url(query, pageno);
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .user_agent(crate::network::default_user_agent())
-            .build()
-            .map_err(|error| EngineError::Message(format!("pubmed: client: {error}")))?;
-        let efetch_xml = runtime.block_on(async move {
-            let esearch_body = fetch(&client, &esearch).await?;
+        let request = async {
+            let deadline = tokio::time::Instant::now() + timeout;
+            let esearch_body = fetch(transport, esearch, timeout, self.proxy()).await?;
             let pmids = parse_ids(&esearch_body);
             if pmids.is_empty() {
-                return Ok::<String, EngineError>(String::new());
+                return Ok(String::new());
             }
-            let efetch = format!(
+            let url = format!(
                 "{EUTILS}/efetch.fcgi?db=pubmed&retmode=xml&id={}",
                 pmids.join(",")
             );
-            fetch(&client, &efetch).await
-        })?;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            fetch(transport, url, remaining, self.proxy()).await
+        };
+        let efetch_xml = if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.block_on(request)
+        } else {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| EngineError::Message(format!("pubmed: runtime: {error}")))?
+                .block_on(request)
+        }?;
         if efetch_xml.is_empty() {
             return Ok(Vec::new());
         }
@@ -107,22 +120,22 @@ impl Engine for PubMed {
     }
 }
 
-async fn fetch(client: &reqwest::Client, url: &str) -> Result<String, EngineError> {
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| EngineError::Message(format!("pubmed: request failed: {error}")))?;
-    if !response.status().is_success() {
+async fn fetch(
+    network: &Network,
+    url: String,
+    timeout: Duration,
+    proxy: Option<&str>,
+) -> Result<String, EngineError> {
+    let response = network
+        .fetch(EngineRequest::get(url), timeout, None, proxy)
+        .await?;
+    if !(200..300).contains(&response.status) {
         return Err(EngineError::Message(format!(
             "pubmed: http status {}",
-            response.status().as_u16()
+            response.status
         )));
     }
-    response
-        .text()
-        .await
-        .map_err(|error| EngineError::Message(format!("pubmed: body: {error}")))
+    Ok(String::from_utf8_lossy(&response.body).into_owned())
 }
 
 /// The PMIDs of an esearch JSON answer.
@@ -136,7 +149,11 @@ fn parse_ids(body: &str) -> Vec<String> {
         .and_then(|list| list.as_array())
         .map(|list| {
             list.iter()
-                .filter_map(|value| value.as_str().map(str::to_string))
+                .filter_map(serde_json::Value::as_str)
+                .filter(|value| {
+                    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+                })
+                .map(str::to_string)
                 .collect()
         })
         .unwrap_or_default()
@@ -322,6 +339,46 @@ mod tests {
         <PubmedData><History><PubMedPubDate PubStatus="accepted"><Year>2024</Year><Month>5</Month><Day>1</Day></PubMedPubDate></History></PubmedData>
       </PubmedArticle>
     </PubmedArticleSet>"##;
+
+    #[tokio::test]
+    async fn upstream_blocks_keep_their_failure_kind() {
+        use crate::engine::FailureKind;
+        use axum::{Router, http::StatusCode, routing::get};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut settings = Settings::defaults();
+        let mut engine = EngineConfig::new("fixture", "mwmbl", "", &["general"]);
+        engine.base_url = Some(base.clone());
+        settings.engines = vec![engine];
+        settings.outgoing.retries = 0;
+        let network = Network::from_settings(&settings).unwrap();
+        let app = Router::new()
+            .route("/limited", get(|| async { StatusCode::TOO_MANY_REQUESTS }))
+            .route(
+                "/captcha",
+                get(|| async { (StatusCode::FORBIDDEN, "captcha required") }),
+            )
+            .route("/denied", get(|| async { StatusCode::FORBIDDEN }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        for (path, kind) in [
+            ("limited", FailureKind::TooManyRequests),
+            ("captcha", FailureKind::Captcha),
+            ("denied", FailureKind::AccessDenied),
+        ] {
+            let error = fetch(
+                &network,
+                format!("{base}/{path}"),
+                Duration::from_secs(2),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(FailureKind::from(&error), kind);
+        }
+        server.abort();
+    }
 
     #[test]
     fn esearch_ids_are_read() {

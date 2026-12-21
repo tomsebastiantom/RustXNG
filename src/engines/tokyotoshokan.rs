@@ -31,10 +31,6 @@ fn site_base(meta: &EngineMeta) -> &str {
         .trim_end_matches('/')
 }
 
-fn is_http(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 /// Tokyo Toshokan, a BitTorrent library for Japanese media.
 pub struct TokyoToshokan {
     meta: EngineMeta,
@@ -96,7 +92,7 @@ impl Engine for TokyoToshokan {
             let Some(url) = absolute_url(&href, base) else {
                 continue;
             };
-            if !is_http(&url) {
+            if !is_http_url(&url) {
                 continue;
             }
             let mut builder = ResultBuilder::new(url, title);

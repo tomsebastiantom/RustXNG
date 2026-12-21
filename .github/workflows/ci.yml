@@ -82,9 +82,9 @@ jobs:
         run: python tools/smoke_agent_setup.py --binary target/debug/rustxng
       - name: Build the example
         run: cargo build --locked --example benchmark
-      - name: Lint the Japanese docs
+      - name: Lint the Markdown docs
         if: runner.os == 'Linux'
-        run: npx --yes markdownlint-cli2@0.24.0 "*.md" "docs/*.md" "tools/page-renderer/*.md"
+        run: npx --yes markdownlint-cli2@0.24.0 "*.md" "docs/*.md" "docs/engineering/*.md" "deploy/*.md" "sdk/*/README.md" "fuzz/*.md" "tools/page-renderer/*.md"
 
   javascript-pages:
     strategy:
@@ -132,12 +132,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: mysql-integration
-      - run: cargo test --locked --test mysql -- --ignored
+      - name: Install PDF extractor
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y poppler-utils poppler-data
+      - name: Build and test with database engines
+        run: cargo test --locked --all-targets --features db-engines
+      - run: cargo test --locked --features db-engines --test mysql -- --ignored
         env:
           MYSQL_TEST_PORT: ${{ job.services.mariadb.ports['3306'] }}
 
   no-default-features:
-    # The documented slim build (no database engines) must keep compiling.
+    # The default build excludes the optional database engines.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

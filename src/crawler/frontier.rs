@@ -4,6 +4,7 @@ use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::crawl::normalize_url;
@@ -12,10 +13,81 @@ use crate::localindex::files::read_bounded;
 use super::save_json;
 
 pub const FRONTIER_FILE: &str = "crawl-frontier.json";
-const CHECKPOINT_VERSION: u32 = 1;
+const CHECKPOINT_VERSION: u32 = 2;
+const MIN_CHECKPOINT_VERSION: u32 = 1;
 pub const MAX_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 const RETRY_PENALTY: u32 = 100;
 const SCORED_RETRIES: u32 = 3;
+
+/// Stable digest of the crawl scope a frontier checkpoint belongs to.
+///
+/// Seeds are normalized, deduplicated and sorted so ordering differences in
+/// the seed file do not split a resumable crawl.
+pub fn seed_scope_digest(site: Option<&str>, seeds: &[String], within_seed_path: bool) -> String {
+    let seeds: Vec<String> = seeds
+        .iter()
+        .filter_map(|seed| normalize_url(seed))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    ordered_scope_digest(site, &seeds, within_seed_path)
+}
+
+/// The digest version-1 checkpoints were named after: seeds in plan order.
+pub fn legacy_seed_scope_digest(site: &str, seeds: &[String], within_seed_path: bool) -> String {
+    ordered_scope_digest(Some(site), seeds, within_seed_path)
+}
+
+fn ordered_scope_digest(site: Option<&str>, seeds: &[String], within_seed_path: bool) -> String {
+    let scope = serde_json::to_vec(&(site, seeds, within_seed_path))
+        .expect("strings and booleans always serialize");
+    crate::engine::util::hex_encode(&Sha256::digest(&scope))
+}
+
+/// Checkpoint filename for a scoped crawl.
+pub fn scoped_frontier_file(scope_digest: &str) -> String {
+    format!("crawl-frontier-sha256-{scope_digest}.json")
+}
+
+/// Whether a filename is the ordinary checkpoint or a valid scoped checkpoint.
+pub fn is_frontier_checkpoint_name(name: &str) -> bool {
+    if name == FRONTIER_FILE {
+        return true;
+    }
+    let Some(digest) = name
+        .strip_prefix("crawl-frontier-sha256-")
+        .and_then(|name| name.strip_suffix(".json"))
+    else {
+        return false;
+    };
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Valid frontier checkpoint filenames directly inside an index directory.
+pub fn frontier_checkpoint_names(index_dir: &Path) -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(index_dir)? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if is_frontier_checkpoint_name(&name) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn valid_scope_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CrawlSource {
@@ -258,10 +330,27 @@ impl PriorityFrontier {
 
     /// Saves unfinished work, including requests interrupted in flight.
     pub fn save_checkpoint(&self, path: &Path) -> io::Result<()> {
+        self.save_checkpoint_inner(path, None)
+    }
+
+    /// Saves unfinished work with the normalized digest of its crawl scope.
+    pub fn save_checkpoint_scoped(&self, path: &Path, scope_digest: &str) -> io::Result<()> {
+        if !valid_scope_digest(scope_digest) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "checkpoint scope digest must be 64 lowercase hex digits",
+            ));
+        }
+        self.save_checkpoint_inner(path, Some(scope_digest))
+    }
+
+    fn save_checkpoint_inner(&self, path: &Path, scope_digest: Option<&str>) -> io::Result<()> {
         #[derive(Serialize)]
         struct CheckpointRef<'a, R: Serialize, D: Serialize> {
             version: u32,
             max_queue: usize,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            scope_digest: Option<&'a str>,
             ready: R,
             delayed: D,
             visited: &'a BTreeSet<String>,
@@ -271,6 +360,7 @@ impl PriorityFrontier {
         let checkpoint = CheckpointRef {
             version: CHECKPOINT_VERSION,
             max_queue: self.max_queue,
+            scope_digest,
             ready: Entries(
                 self.rotation
                     .iter()
@@ -287,20 +377,30 @@ impl PriorityFrontier {
     }
 
     pub fn load_checkpoint(path: &Path) -> io::Result<Self> {
+        Self::load_checkpoint_with_scope(path).map(|(frontier, _)| frontier)
+    }
+
+    /// Loads a checkpoint together with its crawl-scope digest, when recorded.
+    pub fn load_checkpoint_with_scope(path: &Path) -> io::Result<(Self, Option<String>)> {
         Self::read_checkpoint(path).map_err(|error| {
             io::Error::new(error.kind(), format!("load checkpoint {path:?}: {error}"))
         })
     }
 
-    fn read_checkpoint(path: &Path) -> io::Result<Self> {
+    fn read_checkpoint(path: &Path) -> io::Result<(Self, Option<String>)> {
         let bytes = read_bounded(path, MAX_CHECKPOINT_BYTES)?;
         let checkpoint: Checkpoint = serde_json::from_slice(&bytes)
             .map_err(|error| invalid_checkpoint(format!("invalid JSON: {error}")))?;
-        if checkpoint.version != CHECKPOINT_VERSION {
+        if !(MIN_CHECKPOINT_VERSION..=CHECKPOINT_VERSION).contains(&checkpoint.version) {
             return Err(invalid_checkpoint(format!(
                 "unsupported version {}",
                 checkpoint.version
             )));
+        }
+        if let Some(digest) = &checkpoint.scope_digest {
+            if checkpoint.version < CHECKPOINT_VERSION || !valid_scope_digest(digest) {
+                return Err(invalid_checkpoint("invalid checkpoint scope digest"));
+            }
         }
         let mut frontier = Self::new(checkpoint.max_queue);
         if checkpoint
@@ -331,7 +431,7 @@ impl PriorityFrontier {
                 }
             }
         }
-        Ok(frontier)
+        Ok((frontier, checkpoint.scope_digest))
     }
 
     fn reserve(&mut self, url: &str) -> bool {
@@ -396,6 +496,8 @@ where
 struct Checkpoint {
     version: u32,
     max_queue: usize,
+    #[serde(default)]
+    scope_digest: Option<String>,
     ready: Vec<FrontierEntry>,
     delayed: Vec<FrontierEntry>,
     visited: BTreeSet<String>,

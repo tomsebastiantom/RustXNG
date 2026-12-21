@@ -650,7 +650,12 @@ mod schema_3 {
         assert_eq!(urls(&original, "internals"), [OLD_PAGES[1].url]);
         assert_eq!(
             file_names(root.path()),
-            ["index", "index.rxng-op.lock", "index.v3-backup"]
+            [
+                ".index.schedule.lock",
+                "index",
+                "index.rxng-op.lock",
+                "index.v3-backup"
+            ]
         );
 
         let again = LocalIndex::migrate(&dir).unwrap();
@@ -667,7 +672,10 @@ mod schema_3 {
         let writer = LocalIndex::open_for_write(&dir).unwrap();
         assert!(LocalIndex::migrate(&dir).is_err());
         drop(writer);
-        assert_eq!(file_names(root.path()), ["index", "index.rxng-op.lock"]);
+        assert_eq!(
+            file_names(root.path()),
+            [".index.schedule.lock", "index", "index.rxng-op.lock"]
+        );
         assert!(LocalIndex::migrate(&dir).unwrap().migrated);
     }
 
@@ -680,7 +688,10 @@ mod schema_3 {
         damage(&dir, "store");
         let error = LocalIndex::migrate(&dir).unwrap_err();
         assert!(error.contains("damaged"), "{error}");
-        assert_eq!(file_names(root.path()), ["index", "index.rxng-op.lock"]);
+        assert_eq!(
+            file_names(root.path()),
+            [".index.schedule.lock", "index", "index.rxng-op.lock"]
+        );
     }
 
     // Windows cannot rename a directory while a reader maps its files.
@@ -881,6 +892,7 @@ mod maintenance {
         assert_eq!(
             file_names(root.path()),
             [
+                ".index.schedule.lock",
                 "backup",
                 "backup.rxng-op.lock",
                 "index",
@@ -922,6 +934,8 @@ mod maintenance {
     /// Restoring must fail and leave the target and its surroundings alone.
     fn assert_rejected(root: &Path, source: &Path, backup: &Path, reason: &str) {
         let before = file_names(source);
+        // The lock file is the one thing a refused restore may leave.
+        drop(rustxng::localindex::schedule::lock_schedule(source).unwrap());
         let around = file_names(root);
         let error = LocalIndex::restore(backup, source).unwrap_err();
         assert!(error.contains(reason), "{error:?} lacks {reason:?}");
@@ -1214,6 +1228,7 @@ mod maintenance {
         assert_eq!(
             file_names(root.path()),
             [
+                ".index.schedule.lock",
                 "backup",
                 "backup.rxng-op.lock",
                 "index",

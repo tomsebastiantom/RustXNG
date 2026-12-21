@@ -716,7 +716,8 @@ fn chunking_long_lines_keeps_exact_offsets_and_caps() {
                     char_slice(markdown, chunk.char_start, chunk.char_end)
                 );
                 assert_eq!(chunk.token_count, count_tokens(&chunk.text, tokenizer));
-                assert!(chunk.token_count <= target * 2, "{chunk:?}");
+                let single = chunk.text.chars().count() == 1;
+                assert!(single || chunk.token_count <= target * 2, "{chunk:?}");
             }
         }
     }

@@ -1,0 +1,3 @@
+# Local Compose inputs: settings carry secrets, data holds the index.
+settings.toml
+data/

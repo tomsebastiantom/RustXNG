@@ -3,7 +3,7 @@
 //! Upstream configuration equivalents are `cache.ttl` (default 300 s) and
 //! `cache.max_bytes` (default 8 MB); the cache is a bounded LRU with a TTL.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -11,16 +11,35 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 /// Cached response payload (a clone of the parts engines look at).
+///
+/// Headers are shared: a hit clones the `Arc`, not every header pair.
 #[derive(Debug, Clone)]
 pub struct CachedResponse {
     pub status: u16,
     pub final_url: String,
-    pub headers: std::collections::BTreeMap<String, String>,
-    pub body: std::sync::Arc<Vec<u8>>,
+    pub headers: Arc<BTreeMap<String, String>>,
+    pub body: Arc<Vec<u8>>,
     /// `ETag` validator from the origin, kept for conditional revalidation.
     pub etag: Option<String>,
     /// `Last-Modified` validator from the origin, kept for revalidation.
     pub last_modified: Option<String>,
+}
+
+impl CachedResponse {
+    /// Heap bytes this entry keeps alive, spare capacity included.
+    fn cache_bytes(&self) -> usize {
+        self.body.capacity()
+            + self.final_url.capacity()
+            + self.etag.as_ref().map_or(0, String::capacity)
+            + self.last_modified.as_ref().map_or(0, String::capacity)
+            + self
+                .headers
+                .iter()
+                .map(|(name, value)| {
+                    name.capacity() + value.capacity() + std::mem::size_of::<(String, String)>()
+                })
+                .sum::<usize>()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,17 +51,71 @@ pub struct CacheStats {
     pub error: u64,
 }
 
+type CacheKey = Arc<str>;
+
 struct Entry {
     stored: Instant,
     response: CachedResponse,
     size: usize,
+    older: Option<CacheKey>,
+    newer: Option<CacheKey>,
 }
 
 #[derive(Default)]
 struct Inner {
-    entries: HashMap<String, Entry>,
-    order: VecDeque<String>,
+    entries: HashMap<CacheKey, Entry>,
+    oldest: Option<CacheKey>,
+    newest: Option<CacheKey>,
     bytes: usize,
+}
+
+impl Inner {
+    fn unlink(&mut self, older: Option<CacheKey>, newer: Option<CacheKey>) {
+        if let Some(key) = &older {
+            self.entries.get_mut(key).unwrap().newer = newer.clone();
+        } else {
+            self.oldest = newer.clone();
+        }
+        if let Some(key) = newer {
+            self.entries.get_mut(&key).unwrap().older = older;
+        } else {
+            self.newest = older;
+        }
+    }
+
+    fn link_newest(&mut self, key: &CacheKey) -> Option<CacheKey> {
+        let previous = self.newest.replace(Arc::clone(key));
+        if let Some(previous) = &previous {
+            self.entries.get_mut(previous).unwrap().newer = Some(Arc::clone(key));
+        } else {
+            self.oldest = Some(Arc::clone(key));
+        }
+        previous
+    }
+
+    fn lookup(&mut self, key: &str, ttl: Option<Duration>) -> Option<CachedResponse> {
+        let (key, entry) = self.entries.get_key_value(key)?;
+        if ttl.is_some_and(|ttl| entry.stored.elapsed() > ttl) {
+            return None;
+        }
+        let response = entry.response.clone();
+        if entry.newer.is_some() {
+            let key = Arc::clone(key);
+            self.unlink(entry.older.clone(), entry.newer.clone());
+            let older = self.link_newest(&key);
+            let entry = self.entries.get_mut(&key).unwrap();
+            entry.older = older;
+            entry.newer = None;
+        }
+        Some(response)
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.unlink(entry.older, entry.newer);
+            self.bytes -= entry.size;
+        }
+    }
 }
 
 /// A TTL + LRU cache for engine responses.
@@ -87,25 +160,21 @@ impl ResponseCache {
     /// Return a fresh entry. An expired entry counts as a miss but stays
     /// stored so `get_with_stale` can revalidate it with the origin.
     pub fn get(&self, key: &str) -> Option<CachedResponse> {
-        let inner = self.lock();
-        match inner.entries.get(key) {
-            Some(entry) if entry.stored.elapsed() <= self.ttl => {
-                self.hit.fetch_add(1, Ordering::Relaxed);
-                Some(entry.response.clone())
-            }
-            _ => {
-                self.miss.fetch_add(1, Ordering::Relaxed);
-                None
-            }
-        }
+        let response = self.lock().lookup(key, Some(self.ttl));
+        let counter = if response.is_some() {
+            &self.hit
+        } else {
+            &self.miss
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        response
     }
 
     /// Return the entry even when its TTL elapsed, for conditional
     /// revalidation. Counters stay untouched; callers decide how a stale
     /// lookup is counted.
     pub fn get_with_stale(&self, key: &str) -> Option<CachedResponse> {
-        let inner = self.lock();
-        inner.entries.get(key).map(|entry| entry.response.clone())
+        self.lock().lookup(key, None)
     }
 
     /// Extend the TTL of an existing entry after a 304 revalidation.
@@ -122,51 +191,41 @@ impl ResponseCache {
     }
 
     pub fn set(&self, key: &str, response: CachedResponse) {
-        let size = response.body.len() + key.len() + 128;
+        let size = response.cache_bytes()
+            + key.len()
+            + std::mem::size_of::<Entry>()
+            + std::mem::size_of::<CacheKey>();
         if size > self.max_bytes {
             self.error.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        let key: CacheKey = Arc::from(key);
         let mut inner = self.lock();
-        self.remove_locked(&mut inner, key);
+        inner.remove(&key);
+        while inner.bytes > self.max_bytes - size {
+            let oldest = inner.oldest.clone().unwrap();
+            inner.remove(&oldest);
+        }
+        let older = inner.link_newest(&key);
         inner.bytes += size;
         inner.entries.insert(
-            key.to_string(),
+            key,
             Entry {
                 stored: Instant::now(),
                 response,
                 size,
+                older,
+                newer: None,
             },
         );
-        inner.order.push_back(key.to_string());
-        self.evict_locked(&mut inner);
-    }
-
-    fn remove_locked(&self, inner: &mut Inner, key: &str) {
-        if let Some(entry) = inner.entries.remove(key) {
-            inner.bytes = inner.bytes.saturating_sub(entry.size);
-            if let Some(position) = inner.order.iter().position(|candidate| candidate == key) {
-                inner.order.remove(position);
-            }
-        }
-    }
-
-    fn evict_locked(&self, inner: &mut Inner) {
-        while inner.bytes > self.max_bytes {
-            let Some(key) = inner.order.pop_front() else {
-                break;
-            };
-            if let Some(entry) = inner.entries.remove(&key) {
-                inner.bytes = inner.bytes.saturating_sub(entry.size);
-            }
-        }
     }
 
     /// Drop every entry (used by tests and `/stats`).
     pub fn clear(&self) {
         let mut inner = self.lock();
         inner.entries.clear();
-        inner.order.clear();
+        inner.oldest = None;
+        inner.newest = None;
         inner.bytes = 0;
     }
 
@@ -190,11 +249,17 @@ mod tests {
         CachedResponse {
             status: 200,
             final_url: "https://example.com/".into(),
-            headers: Default::default(),
+            headers: Arc::new(BTreeMap::new()),
             body: std::sync::Arc::new(body.as_bytes().to_vec()),
             etag: None,
             last_modified: None,
         }
+    }
+
+    fn single_entry_bytes() -> usize {
+        let cache = ResponseCache::default();
+        cache.set("a", response("x"));
+        cache.stats().bytes
     }
 
     #[test]
@@ -214,20 +279,87 @@ mod tests {
     }
 
     #[test]
-    fn entries_expire_after_the_ttl() {
-        let cache = ResponseCache::new(Duration::from_millis(0), 1024);
-        cache.set("key", response("x"));
-        std::thread::sleep(Duration::from_millis(2));
-        assert!(cache.get("key").is_none());
+    fn expired_misses_do_not_promote_but_stale_lookups_do() {
+        let ttl = Duration::from_secs(60);
+        let cache = ResponseCache::new(ttl, 2 * single_entry_bytes());
+        for key in ["a", "b"] {
+            cache.set(key, response("x"));
+            cache.lock().entries.get_mut(key).unwrap().stored -= ttl + Duration::from_secs(1);
+        }
+        assert!(cache.get("a").is_none());
+        cache.set("c", response("x"));
+        assert!(cache.get_with_stale("a").is_none());
+        assert!(cache.get_with_stale("b").is_some());
+        cache.set("d", response("x"));
+        assert!(cache.get_with_stale("c").is_none());
+        assert_eq!((cache.stats().hit, cache.stats().miss), (0, 1));
+        assert!(cache.refresh("b"));
+        assert!(cache.get("b").is_some());
     }
 
     #[test]
     fn the_cache_stays_within_its_size_budget() {
-        let cache = ResponseCache::new(Duration::from_secs(60), 200);
+        let cache = ResponseCache::new(Duration::from_secs(60), 1024);
         for index in 0..50 {
             cache.set(&format!("key-{index}"), response(&"x".repeat(64)));
         }
-        assert!(cache.stats().bytes <= 200);
+        assert!(cache.stats().bytes <= 1024);
+    }
+
+    #[test]
+    fn promotions_and_replacements_preserve_exact_eviction_order() {
+        let budget = 4 * single_entry_bytes();
+        let cache = ResponseCache::new(Duration::from_secs(60), budget);
+        for key in ["a", "b", "c", "d"] {
+            cache.set(key, response("x"));
+        }
+        for _ in 0..100 {
+            for key in ["c", "a", "a"] {
+                assert!(cache.get(key).is_some());
+            }
+        }
+        cache.set("c", response("y"));
+        for (key, evicted) in [("e", "b"), ("f", "d"), ("g", "a")] {
+            cache.set(key, response("x"));
+            assert!(cache.get(evicted).is_none());
+            assert_eq!(cache.stats().entries, 4);
+            assert_eq!(cache.stats().bytes, budget);
+        }
+        assert_eq!(cache.get("c").unwrap().body.as_slice(), b"y");
+    }
+
+    #[test]
+    fn a_large_replacement_evicts_only_as_many_entries_as_needed() {
+        let size = single_entry_bytes();
+        let cache = ResponseCache::new(Duration::from_secs(60), 4 * size);
+        for key in ["a", "b", "c", "d"] {
+            cache.set(key, response("x"));
+        }
+        cache.set("d", response(&"x".repeat(2 * size + 1)));
+        assert_eq!(cache.stats().bytes, 4 * size);
+        assert_eq!(cache.stats().entries, 2);
+        assert!(cache.get("c").is_some());
+        assert!(cache.get("d").is_some());
+        cache.clear();
+        cache.set("e", response("x"));
+        assert_eq!(cache.stats().bytes, size);
+        assert!(cache.get("e").is_some());
+    }
+
+    #[test]
+    fn unique_request_churn_keeps_only_active_locks() {
+        let cache = Cache::default();
+        let active = cache.request_lock("shared");
+        for index in 0..10_000 {
+            drop(cache.request_lock(&index.to_string()));
+        }
+        assert_eq!(cache.requests.lock().unwrap().len(), 1);
+        let waiter = cache.request_lock("shared");
+        assert!(Arc::ptr_eq(&active, &waiter));
+        drop(active);
+        assert!(Arc::ptr_eq(&waiter, &cache.request_lock("shared")));
+        drop(waiter);
+        assert!(cache.requests.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -268,14 +400,79 @@ pub enum CacheBackend {
 /// Cache facade used by the network layer and the HTTP handlers.
 pub struct Cache {
     backend: CacheBackend,
-    requests: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    requests: Arc<RequestLocks>,
+}
+
+type RequestLocks = Mutex<HashMap<CacheKey, Weak<RequestLock>>>;
+
+pub(crate) struct RequestLock {
+    pub(crate) mutex: tokio::sync::Mutex<()>,
+    cache_wait: Mutex<CacheWait>,
+    key: CacheKey,
+    requests: Arc<RequestLocks>,
+}
+
+impl Drop for RequestLock {
+    fn drop(&mut self) {
+        let mut requests = self
+            .requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        // A new caller can replace the dead weak reference before this drop acquires the lock.
+        if requests
+            .get(&self.key)
+            .is_some_and(|lock| std::ptr::eq(lock.as_ptr(), self))
+        {
+            requests.remove(&self.key);
+        }
+    }
+}
+
+#[derive(Default)]
+struct CacheWait {
+    elapsed: Duration,
+    started: Option<tokio::time::Instant>,
+}
+
+impl RequestLock {
+    fn wait_state(&self) -> std::sync::MutexGuard<'_, CacheWait> {
+        self.cache_wait
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(crate) fn cache_wait(&self) -> Duration {
+        let wait = self.wait_state();
+        wait.elapsed + wait.started.map_or(Duration::ZERO, |start| start.elapsed())
+    }
+
+    /// Tracks cache time while the caller holds this request's mutex.
+    pub(crate) async fn track_cache_wait<T>(
+        &self,
+        operation: impl std::future::Future<Output = T>,
+    ) -> T {
+        struct Wait<'a>(&'a RequestLock);
+
+        impl Drop for Wait<'_> {
+            fn drop(&mut self) {
+                let mut wait = self.0.wait_state();
+                if let Some(start) = wait.started.take() {
+                    wait.elapsed += start.elapsed();
+                }
+            }
+        }
+
+        self.wait_state().started = Some(tokio::time::Instant::now());
+        let _wait = Wait(self);
+        operation.await
+    }
 }
 
 impl Default for Cache {
     fn default() -> Self {
         Self {
             backend: CacheBackend::Memory(ResponseCache::default()),
-            requests: Mutex::default(),
+            requests: Arc::default(),
         }
     }
 }
@@ -284,7 +481,7 @@ impl Cache {
     pub fn memory(ttl: Duration, max_bytes: usize) -> Self {
         Self {
             backend: CacheBackend::Memory(ResponseCache::new(ttl, max_bytes)),
-            requests: Mutex::default(),
+            requests: Arc::default(),
         }
     }
 
@@ -293,29 +490,41 @@ impl Cache {
     pub fn valkey(url: &str, ttl: Duration) -> Self {
         Self {
             backend: CacheBackend::Valkey(ValkeyCache::new(url, ttl)),
-            requests: Mutex::default(),
+            requests: Arc::default(),
         }
     }
 
-    /// Coordinate cache misses without serializing unrelated requests. Weak
-    /// entries do not keep completed requests alive; prune them on the next miss.
-    /// Dropping a cancelled fetch also releases its lock for the next caller.
-    pub(crate) fn request_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    /// Coordinates concurrent misses until the last caller releases the lock.
+    pub(crate) fn request_lock(&self, key: &str) -> Arc<RequestLock> {
         let mut requests = self
             .requests
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        requests.retain(|_, lock| lock.strong_count() > 0);
         if let Some(lock) = requests.get(key).and_then(Weak::upgrade) {
             return lock;
         }
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
-        requests.insert(key.to_owned(), Arc::downgrade(&lock));
+        let key: CacheKey = Arc::from(key);
+        let lock = Arc::new(RequestLock {
+            mutex: tokio::sync::Mutex::default(),
+            cache_wait: Mutex::default(),
+            key: Arc::clone(&key),
+            requests: Arc::clone(&self.requests),
+        });
+        requests.insert(key, Arc::downgrade(&lock));
         lock
     }
 
     pub fn key(method: &str, url: &str, body: &str) -> String {
         ResponseCache::key(method, url, body)
+    }
+
+    /// Longest extra wait a caller behind a request lock may owe to the backend.
+    pub(crate) fn request_cache_allowance(&self) -> Duration {
+        match &self.backend {
+            CacheBackend::Memory(_) => Duration::ZERO,
+            // Two lookups and one write can run under the request lock.
+            CacheBackend::Valkey(_) => CACHE_TIMEOUT * 3,
+        }
     }
 
     pub async fn get(&self, key: &str) -> Option<CachedResponse> {
@@ -371,6 +580,59 @@ impl Cache {
 /// shared with a namespaced instance.
 const VALKEY_KEY_PREFIX: &str = "rustxng:cache:";
 
+/// Longest wait for one backend exchange, connect included.
+///
+/// The cache is optional, so it gets its own budget instead of the caller's.
+const CACHE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Consecutive failures after which the backend is skipped.
+const BREAKER_THRESHOLD: u32 = 3;
+
+/// How long an open breaker skips the backend before probing it again.
+const BREAKER_COOLDOWN: Duration = Duration::from_secs(15);
+
+/// Keeps a dead backend from costing every request a timeout.
+#[derive(Default)]
+struct Breaker {
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
+impl Breaker {
+    fn is_open(&self, now: Instant) -> bool {
+        self.retry_at.is_some_and(|retry_at| now < retry_at)
+    }
+
+    /// Whether to contact the backend; after a cooldown only one probe passes.
+    fn admit(&mut self, now: Instant) -> bool {
+        if self.is_open(now) {
+            return false;
+        }
+        if self.retry_at.is_some() {
+            self.retry_at = Some(now + BREAKER_COOLDOWN);
+        }
+        true
+    }
+
+    fn record(&mut self, succeeded: bool, now: Instant) {
+        if succeeded {
+            *self = Self::default();
+            return;
+        }
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= BREAKER_THRESHOLD {
+            self.retry_at = Some(now + BREAKER_COOLDOWN);
+        }
+    }
+}
+
+/// Why a command produced no reply.
+enum CommandError {
+    /// The backend was not contacted: the breaker is open or it is busy.
+    Skipped,
+    Failed,
+}
+
 /// A cache stored in Valkey / Redis, like the upstream valkey cache backend.
 pub struct ValkeyCache {
     url: String,
@@ -379,7 +641,7 @@ pub struct ValkeyCache {
     hit: AtomicU64,
     miss: AtomicU64,
     error: AtomicU64,
-    entries: AtomicU64,
+    breaker: Mutex<Breaker>,
 }
 
 impl ValkeyCache {
@@ -391,25 +653,49 @@ impl ValkeyCache {
             hit: AtomicU64::new(0),
             miss: AtomicU64::new(0),
             error: AtomicU64::new(0),
-            entries: AtomicU64::new(0),
+            breaker: Mutex::default(),
         }
     }
 
-    async fn raw_command(&self, args: &[&str]) -> Result<ValkeyReply, String> {
-        let mut pooled = self.connection.lock().await;
-        // Cancellation must discard the connection.
-        let mut connection = match pooled.take() {
-            Some(connection) => connection,
-            None => ValkeyConnection::connect(&self.url).await?,
+    fn breaker(&self) -> std::sync::MutexGuard<'_, Breaker> {
+        self.breaker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    async fn raw_command(&self, args: &[&str]) -> Result<ValkeyReply, CommandError> {
+        if self.breaker().is_open(Instant::now()) {
+            return Err(CommandError::Skipped);
+        }
+        // Waiting for the shared connection says nothing about backend health.
+        let deadline = tokio::time::Instant::now() + CACHE_TIMEOUT;
+        let Ok(mut pooled) = tokio::time::timeout_at(deadline, self.connection.lock()).await else {
+            return Err(CommandError::Skipped);
         };
-        let response = connection.command(args).await;
-        if response.is_ok() {
-            *pooled = Some(connection);
+        if tokio::time::Instant::now() >= deadline || !self.breaker().admit(Instant::now()) {
+            return Err(CommandError::Skipped);
         }
-        response
+        let exchange = async {
+            // Cancellation must discard the connection.
+            let mut connection = match pooled.take() {
+                Some(connection) => connection,
+                None => ValkeyConnection::connect(&self.url).await?,
+            };
+            let response = connection.command(args).await?;
+            *pooled = Some(connection);
+            Ok::<_, String>(response)
+        };
+        let outcome = tokio::time::timeout_at(deadline, exchange)
+            .await
+            .unwrap_or_else(|_| Err("cache: timed out".into()));
+        self.breaker().record(outcome.is_ok(), Instant::now());
+        outcome.map_err(|error| {
+            tracing::debug!(%error, "cache command failed");
+            CommandError::Failed
+        })
     }
 
-    async fn command(&self, args: &[&str]) -> Result<Option<String>, String> {
+    async fn command(&self, args: &[&str]) -> Result<Option<String>, CommandError> {
         Ok(flatten_reply(self.raw_command(args).await?))
     }
 
@@ -438,8 +724,10 @@ impl ValkeyCache {
                 self.miss.fetch_add(1, Ordering::Relaxed);
                 None
             }
-            Err(_) => {
-                self.error.fetch_add(1, Ordering::Relaxed);
+            Err(failure) => {
+                if matches!(failure, CommandError::Failed) {
+                    self.error.fetch_add(1, Ordering::Relaxed);
+                }
                 self.miss.fetch_add(1, Ordering::Relaxed);
                 None
             }
@@ -453,13 +741,11 @@ impl ValkeyCache {
         };
         let ttl = self.ttl.as_secs().max(1).to_string();
         let key = Self::namespaced(key);
-        match self.command(&["SET", &key, &payload, "EX", &ttl]).await {
-            Ok(_) => {
-                self.entries.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(_) => {
-                self.error.fetch_add(1, Ordering::Relaxed);
-            }
+        if matches!(
+            self.command(&["SET", &key, &payload, "EX", &ttl]).await,
+            Err(CommandError::Failed)
+        ) {
+            self.error.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -534,7 +820,10 @@ impl ValkeyCache {
         CacheStats {
             hit: self.hit.load(Ordering::Relaxed),
             miss: self.miss.load(Ordering::Relaxed),
-            entries: self.entries.load(Ordering::Relaxed) as usize,
+            // The namespace lives on a shared server whose entries expire and
+            // are overwritten server side, so a client-side live count can only
+            // drift; only the memory backend reports `entries` and `bytes`.
+            entries: 0,
             bytes: 0,
             error: self.error.load(Ordering::Relaxed),
         }
@@ -547,7 +836,7 @@ fn encode_response(response: &CachedResponse) -> Option<String> {
     let document = serde_json::json!({
         "status": response.status,
         "final_url": response.final_url,
-        "headers": response.headers,
+        "headers": response.headers.as_ref(),
         "body": base64::engine::general_purpose::STANDARD.encode(response.body.as_slice()),
         // Optional validators. Older payloads omit both keys and older
         // decoders ignore them, so the format stays compatible in both
@@ -575,7 +864,7 @@ fn decode_response(payload: &str) -> Option<CachedResponse> {
                 .filter_map(|(key, value)| {
                     value.as_str().map(|value| (key.clone(), value.to_string()))
                 })
-                .collect()
+                .collect::<BTreeMap<String, String>>()
         })
         .unwrap_or_default();
     Some(CachedResponse {
@@ -585,7 +874,7 @@ fn decode_response(payload: &str) -> Option<CachedResponse> {
             .and_then(|value| value.as_str())
             .unwrap_or_default()
             .to_string(),
-        headers,
+        headers: Arc::new(headers),
         body: std::sync::Arc::new(body),
         etag: document
             .get("etag")
@@ -638,6 +927,47 @@ pub(crate) fn bounded_resp_length(header: &str, limit: usize) -> Result<usize, S
     Ok(length)
 }
 
+/// Encode a RESP array command from string arguments.
+pub(crate) fn encode_resp_command(args: &[&str]) -> String {
+    let mut request = format!("*{}\r\n", args.len());
+    for argument in args {
+        request.push_str(&format!("${}\r\n{}\r\n", argument.len(), argument));
+    }
+    request
+}
+
+/// Charge `cost` wire bytes against a reply budget, failing if exceeded.
+pub(crate) fn charge_resp_budget(
+    budget: &mut usize,
+    cost: usize,
+    label: &str,
+) -> Result<(), String> {
+    *budget = budget
+        .checked_sub(cost)
+        .ok_or_else(|| format!("{label}: reply larger than {MAX_REPLY_TOTAL} bytes"))?;
+    Ok(())
+}
+
+/// Validate one RESP header line, charge it against `budget`, and split its marker and payload.
+pub(crate) fn parse_resp_header_line<'a>(
+    line: &'a str,
+    budget: &mut usize,
+    label: &str,
+) -> Result<(char, &'a str), String> {
+    if line.is_empty() {
+        return Err(format!("{label}: connection closed"));
+    }
+    if !line.ends_with('\n') {
+        return Err(format!(
+            "{label}: header line longer than {MAX_LINE_LENGTH}"
+        ));
+    }
+    charge_resp_budget(budget, line.len(), label)?;
+    let mut chars = line.chars();
+    let marker = chars.next().unwrap_or(' ');
+    Ok((marker, chars.as_str().trim_end()))
+}
+
 /// A tiny RESP client over a Tokio stream.
 struct ValkeyConnection {
     reader: tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
@@ -680,10 +1010,7 @@ impl ValkeyConnection {
     /// Run one command and return its raw reply.
     async fn command(&mut self, args: &[&str]) -> Result<ValkeyReply, String> {
         use tokio::io::AsyncWriteExt as _;
-        let mut request = format!("*{}\r\n", args.len());
-        for argument in args {
-            request.push_str(&format!("${}\r\n{}\r\n", argument.len(), argument));
-        }
+        let request = encode_resp_command(args);
         self.writer
             .write_all(request.as_bytes())
             .await
@@ -698,11 +1025,7 @@ impl ValkeyConnection {
 
     /// Charge `cost` wire bytes against the current reply's budget.
     fn charge_reply(&mut self, cost: usize) -> Result<(), String> {
-        self.reply_budget = self
-            .reply_budget
-            .checked_sub(cost)
-            .ok_or_else(|| format!("cache: reply larger than {MAX_REPLY_TOTAL} bytes"))?;
-        Ok(())
+        charge_resp_budget(&mut self.reply_budget, cost, "cache")
     }
 
     fn read_reply(
@@ -724,16 +1047,8 @@ impl ValkeyConnection {
             .read_line(&mut line)
             .await
             .map_err(|error| error.to_string())?;
-        if line.is_empty() {
-            return Err("cache: connection closed".into());
-        }
-        if !line.ends_with('\n') {
-            return Err(format!("cache: header line longer than {MAX_LINE_LENGTH}"));
-        }
-        self.charge_reply(line.len())?;
-        let mut chars = line.chars();
-        let marker = chars.next().unwrap_or(' ');
-        let rest = chars.as_str().trim_end().to_string();
+        let (marker, rest) = parse_resp_header_line(&line, &mut self.reply_budget, "cache")?;
+        let rest = rest.to_string();
         Ok(match marker {
             '+' => ValkeyReply::Simple(rest),
             '-' => return Err(format!("cache: {rest}")),
@@ -766,7 +1081,7 @@ impl ValkeyConnection {
 }
 
 /// The byte length of one bulk reply, or `None` for the RESP nil bulk.
-fn resp_bulk_length(header: &str) -> Result<Option<usize>, String> {
+pub(crate) fn resp_bulk_length(header: &str) -> Result<Option<usize>, String> {
     if header.starts_with('-') {
         return Ok(None);
     }
@@ -774,7 +1089,7 @@ fn resp_bulk_length(header: &str) -> Result<Option<usize>, String> {
 }
 
 /// The element count of one array reply header.
-fn resp_element_count(header: &str) -> Result<usize, String> {
+pub(crate) fn resp_element_count(header: &str) -> Result<usize, String> {
     // A negative count is the RESP nil array, which carries no elements.
     if header.starts_with('-') {
         return Ok(0);
@@ -982,10 +1297,65 @@ mod valkey_tests {
         server.await.unwrap();
     }
 
+    #[test]
+    fn the_breaker_opens_after_repeated_failures_and_probes_once() {
+        let start = Instant::now();
+        let mut breaker = Breaker::default();
+        for _ in 0..BREAKER_THRESHOLD - 1 {
+            breaker.record(false, start);
+        }
+        assert!(breaker.admit(start), "below the threshold");
+        breaker.record(false, start);
+        assert!(!breaker.admit(start));
+        let later = start + BREAKER_COOLDOWN;
+        assert!(breaker.admit(later), "one probe after the cooldown");
+        assert!(!breaker.admit(later), "only one probe at a time");
+        breaker.record(true, later);
+        assert!(breaker.admit(later));
+    }
+
     #[tokio::test]
-    async fn cache_reads_and_writes_respect_the_fetch_deadline() {
+    async fn a_dead_backend_is_skipped_after_repeated_timeouts() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let cache = Cache::valkey(&url, Duration::from_secs(60));
+        for _ in 0..BREAKER_THRESHOLD {
+            assert!(cache.get("key").await.is_none());
+        }
+        let started = Instant::now();
+        for _ in 0..20 {
+            assert!(cache.get("key").await.is_none());
+        }
+        assert!(started.elapsed() < CACHE_TIMEOUT);
+        assert_eq!(cache.stats().error, u64::from(BREAKER_THRESHOLD));
+    }
+
+    #[tokio::test]
+    async fn connection_queue_and_exchange_share_one_command_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cache = ValkeyCache::new(
+            &format!("redis://{}", listener.local_addr().unwrap()),
+            Duration::from_secs(60),
+        );
+        let guard = cache.connection.lock().await;
+        let started = Instant::now();
+        let (response, _) = tokio::join!(cache.get("queued"), async {
+            tokio::time::sleep(Duration::from_millis(170)).await;
+            drop(guard);
+        });
+        assert!(response.is_none());
+        assert_eq!(cache.error.load(Ordering::Relaxed), 1);
+        assert!(
+            started.elapsed() < Duration::from_millis(365),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hung_cache_never_spends_the_fetch_budget() {
         use crate::engine::EngineRequest;
-        use crate::network::{Network, NetworkError};
+        use crate::network::Network;
         use axum::{Router, routing::get};
 
         let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -998,8 +1368,11 @@ mod valkey_tests {
             .await
             .unwrap();
         });
-        let network = Network::from_settings(&crate::settings::Settings::defaults()).unwrap();
-        let mut outcomes = Vec::new();
+        let mut settings = crate::settings::Settings::defaults();
+        let mut engine = crate::settings::EngineConfig::new("fixture", "mwmbl", "", &["general"]);
+        engine.base_url = Some(url.clone());
+        settings.engines = vec![engine];
+        let network = Network::from_settings(&settings).unwrap();
         for stall_write in [false, true] {
             let redis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let cache = Cache::valkey(
@@ -1011,9 +1384,7 @@ mod valkey_tests {
                 let mut stream = tokio::io::BufReader::new(stream);
                 assert_eq!(read_command(&mut stream).await[0], "GET");
                 if stall_write {
-                    // GET (fast path), GET (under the request lock) and GET
-                    // (stale lookup) all miss before the origin response is
-                    // written back with SET.
+                    // Three lookups miss before the response is written back.
                     for _ in 0..2 {
                         stream.get_mut().write_all(b"$-1\r\n").await.unwrap();
                         assert_eq!(read_command(&mut stream).await[0], "GET");
@@ -1023,6 +1394,7 @@ mod valkey_tests {
                 }
                 std::future::pending::<()>().await;
             });
+            // The fetch budget is shorter than one cache timeout.
             let response = tokio::time::timeout(
                 Duration::from_secs(2),
                 network.fetch(
@@ -1033,21 +1405,14 @@ mod valkey_tests {
                 ),
             )
             .await;
-            outcomes.push((stall_write, response));
             server.abort();
+            assert_eq!(
+                response.unwrap().unwrap().text(),
+                "fresh response",
+                "stall_write={stall_write}"
+            );
         }
         http_server.abort();
-        assert!(
-            outcomes.iter().all(|(_, response)| response.is_ok()),
-            "cache exceeded request budget: {outcomes:?}"
-        );
-        for (stall_write, response) in outcomes {
-            if stall_write {
-                assert_eq!(response.unwrap().unwrap().text(), "fresh response");
-            } else {
-                assert!(matches!(response.unwrap(), Err(NetworkError::Timeout)));
-            }
-        }
     }
 
     #[test]
@@ -1055,9 +1420,11 @@ mod valkey_tests {
         let response = CachedResponse {
             status: 200,
             final_url: "https://example.test/".into(),
-            headers: [("content-type".to_string(), "text/html".to_string())]
-                .into_iter()
-                .collect(),
+            headers: Arc::new(
+                [("content-type".to_string(), "text/html".to_string())]
+                    .into_iter()
+                    .collect(),
+            ),
             body: std::sync::Arc::new(b"hello".to_vec()),
             etag: Some("\"v1\"".into()),
             last_modified: Some("Thu, 01 Jan 2026 00:00:00 GMT".into()),

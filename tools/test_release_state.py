@@ -49,6 +49,19 @@ class ReleaseStateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan('0.27.1', '0.27.1', [draft], False)
 
+    def test_prerelease_baseline_requires_prerelease_flag_and_rejects_stable_flag(self):
+        rc_published = {'tag_name': 'v1.0.0-rc.1', 'draft': False, 'prerelease': True}
+        result = plan('1.0.0-rc.1', '1.0.0-rc.1', [rc_published], True)
+        self.assertEqual((result['created'], result['prepare_pr']), ('false', 'true'))
+
+        wrong_stable = {'tag_name': 'v1.0.0-rc.1', 'draft': False, 'prerelease': False}
+        with self.assertRaises(ValueError):
+            plan('1.0.0-rc.1', '1.0.0-rc.1', [wrong_stable], True)
+
+        wrong_rc = {'tag_name': 'v0.80.0', 'draft': False, 'prerelease': True}
+        with self.assertRaises(ValueError):
+            plan('0.80.0', '0.80.0', [wrong_rc], True)
+
 
 if __name__ == '__main__':
     unittest.main()

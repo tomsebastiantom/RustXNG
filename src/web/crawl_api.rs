@@ -21,7 +21,6 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use futures::stream::{FuturesUnordered, StreamExt};
-use scraper::Html;
 use serde::Deserialize;
 use tokio::time::Instant;
 use url::Url;
@@ -51,6 +50,10 @@ const CRAWL_DEADLINE: Duration = Duration::from_secs(90);
 /// Most `include_paths`/`exclude_paths` patterns per direction: a regex is
 /// evaluated for every candidate, so the list itself stays bounded.
 const MAX_PATH_PATTERNS: usize = 8;
+/// Most memory one compiled path pattern may take; nested repetitions such as
+/// `(a{100}){100}` grow far beyond the length of their text. A few Unicode
+/// classes such as `\w` already need more than 64 KiB.
+const MAX_PATTERN_BYTES: usize = 256 * 1024;
 /// Most URLs queued for later levels. Each page may hand the frontier
 /// `MAX_PAGE_LINKS` candidates; the queue bound keeps `seen`/`frontier`
 /// proportional to the work, not to a link-farm page's markup.
@@ -333,7 +336,10 @@ fn path_patterns(value: Option<&str>, name: &str) -> Result<Vec<regex::Regex>, S
         if patterns.len() >= MAX_PATH_PATTERNS {
             break;
         }
-        match regex::Regex::new(part) {
+        let compiled = regex::RegexBuilder::new(part)
+            .size_limit(MAX_PATTERN_BYTES)
+            .build();
+        match compiled {
             Ok(pattern) => patterns.push(pattern),
             Err(reason) => {
                 return Err(format!("invalid {name} pattern {part:?}: {reason}"));
@@ -412,13 +418,13 @@ fn dissect(
     x_robots_tag: Option<&str>,
     link_header: Option<&str>,
     content: ContentOptions,
-) -> Dissected {
+) -> Result<Dissected, String> {
     let ContentOptions {
         max_chars,
         include_records,
         chunking,
     } = content;
-    let document = Html::parse_document(body);
+    let document = crate::content::parse_html(body)?;
     let records = if include_records {
         crate::extract::records_from_document(url, &document, MAX_CRAWL_RECORDS)
     } else {
@@ -450,10 +456,9 @@ fn dissect(
     let Ok(base) = Url::parse(url) else {
         // Unreachable for pages that were actually served — `raw_resolved`
         // only returns for a parseable URL — but keep the cap honest.
-        let full = crate::content::main_markdown(&document, None, usize::MAX);
-        let truncated = full.chars().count() > max_chars;
-        let markdown = crate::content::truncate_markdown(&full, max_chars);
-        return Dissected {
+        let (markdown, truncated) =
+            crate::content::main_markdown_limited(&document, None, max_chars);
+        return Ok(Dissected {
             chunks: chunking.map(|chunking| chunking.split(&markdown)),
             markdown,
             truncated,
@@ -480,15 +485,14 @@ fn dissect(
                 let feeds = crate::content::feed_links(&document, None);
                 (!feeds.is_empty()).then_some(feeds)
             },
-        };
+        });
     };
     // The served URL sets the crawl boundary; the declared `<base href>`
     // sets how the page's own relative links resolve.
     let served = base;
     let base = crate::content::document_base(&document, url).unwrap_or_else(|| served.clone());
-    let full = crate::content::main_markdown(&document, Some(&base), usize::MAX);
-    let truncated = full.chars().count() > max_chars;
-    let markdown = crate::content::truncate_markdown(&full, max_chars);
+    let (markdown, truncated) =
+        crate::content::main_markdown_limited(&document, Some(&base), max_chars);
     let links = crate::crawl::page_links_limited(&document, &base, crate::crawl::MAX_PAGE_LINKS);
     // Links only propagate when the page stays inside the crawl: a
     // `meta[name=robots]` or `X-Robots-Tag` `nofollow` forbids expanding
@@ -521,7 +525,7 @@ fn dissect(
             .unwrap_or(false)
     })
     .collect();
-    Dissected {
+    Ok(Dissected {
         chunks: chunking.map(|chunking| chunking.split(&markdown)),
         markdown,
         truncated,
@@ -548,7 +552,7 @@ fn dissect(
             let feeds = crate::content::feed_links(&document, Some(&base));
             (!feeds.is_empty()).then_some(feeds)
         },
-    }
+    })
 }
 
 /// Fetch and dissect one page; every failure degrades to an error entry
@@ -647,7 +651,7 @@ async fn fetch_page(
         include_records: bounds.include_records,
         chunking: bounds.chunking,
     };
-    let parts = match tokio::task::spawn_blocking(move || {
+    let parts = crate::content::run_parser(move || {
         dissect(
             &body,
             &final_url,
@@ -658,16 +662,10 @@ async fn fetch_page(
         )
     })
     .await
-    {
+    .and_then(|parts| parts);
+    let parts = match parts {
         Ok(parts) => parts,
-        Err(join) => {
-            return PageOutcome::error(
-                url,
-                depth,
-                &format!("page analysis failed: {join}"),
-                started,
-            );
-        }
+        Err(reason) => return PageOutcome::error(url, depth, &reason, started),
     };
     PageOutcome {
         page: CrawledPage {
@@ -735,9 +733,10 @@ async fn crawl_site(
     reader: &PageReader,
     seed: &str,
     bounds: &CrawlBounds,
+    time: Duration,
 ) -> Result<CrawlReport, String> {
     let started = Instant::now();
-    let deadline = started + CRAWL_DEADLINE;
+    let deadline = started + time;
     let mut errors: Vec<String> = Vec::new();
     let mut pages: Vec<CrawledPage> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::from([seed.to_string()]);
@@ -760,9 +759,13 @@ async fn crawl_site(
     let mut truncated = false;
     let mut deadline_hit = false;
     let mut fetches_done = 0usize;
+    // The budget counts fetches, not reported pages: redirects that converge
+    // on one page would otherwise buy any number of further requests.
+    let mut scheduled = 0usize;
     let mut level = 0usize;
 
-    'outer: while level <= bounds.depth && !frontier.is_empty() && pages.len() < bounds.limit {
+    while level <= bounds.depth && !frontier.is_empty() && scheduled < bounds.limit && !deadline_hit
+    {
         // The deadline is checked once per level and bounds that level's
         // fetches, so a page may overstay by at most one fetch timeout.
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -770,12 +773,13 @@ async fn crawl_site(
             deadline_hit = true;
             break;
         }
-        let budget = bounds.limit - pages.len();
+        let budget = bounds.limit - scheduled;
         if frontier.len() > budget {
             // More candidates than the page limit allows.
             truncated = true;
         }
         let level_urls: Vec<String> = frontier.drain(..budget.min(frontier.len())).collect();
+        scheduled += level_urls.len();
         if level == 0 && bounds.include_sitemap && bounds.depth > 0 {
             // Declared-only pages a link walk cannot reach: the site's own
             // sitemap joins the frontier as depth-1 candidates. Seed-page
@@ -810,12 +814,17 @@ async fn crawl_site(
             for (order, url) in level_urls.iter().enumerate() {
                 if fetches_done > 0 {
                     if deadline.saturating_duration_since(Instant::now()) <= delay {
+                        // The pages this level already read are still kept.
                         deadline_hit = true;
-                        break 'outer;
+                        break;
                     }
                     tokio::time::sleep(delay).await;
                 }
-                let outcome = fetch_page(reader, url, &boundary, level, bounds).await;
+                let fetch = fetch_page(reader, url, &boundary, level, bounds);
+                let Ok(outcome) = tokio::time::timeout_at(deadline, fetch).await else {
+                    deadline_hit = true;
+                    break;
+                };
                 fetches_done += 1;
                 outcomes.push((order, outcome));
             }
@@ -906,7 +915,7 @@ async fn crawl_site(
         level += 1;
     }
 
-    if !frontier.is_empty() && pages.len() >= bounds.limit {
+    if !frontier.is_empty() && scheduled >= bounds.limit {
         // The limit fired with admitted candidates still queued.
         truncated = true;
     }
@@ -914,7 +923,7 @@ async fn crawl_site(
         truncated = true;
         errors.push(format!(
             "crawl deadline of {}s reached; the pages collected so far are returned",
-            CRAWL_DEADLINE.as_secs()
+            time.as_secs()
         ));
     }
     match pages.first() {
@@ -1002,7 +1011,7 @@ pub async fn crawl(
         language,
         include_sitemap: flag_enabled(&params.include_sitemap),
     };
-    match crawl_site(&state.searcher.page_reader, &seed, &bounds).await {
+    match crawl_site(&state.searcher.page_reader, &seed, &bounds, CRAWL_DEADLINE).await {
         Ok(mut report) => {
             let pages = std::mem::take(&mut report.pages);
             budgeted_response(pages, 0, budget, chunking, move |pages, cut| {
@@ -1128,6 +1137,53 @@ mod tests {
             include_sitemap: false,
         };
         assert!(admitted("https://example.com/anything", &open));
+    }
+
+    #[tokio::test]
+    async fn a_paced_crawl_keeps_the_pages_read_before_the_deadline() {
+        use axum::{Router, response::Html, routing::get};
+        let links = "<p>Seed.</p><a href=/a>a</a><a href=/hang>hang</a><a href=/c>c</a>";
+        let app = Router::new()
+            .route(
+                "/robots.txt",
+                get(|| async { "User-agent: *\nCrawl-delay: 1\n" }),
+            )
+            .route("/", get(move || async move { Html(links) }))
+            .route("/a", get(|| async { Html("<p>Alpha.</p>") }))
+            .route("/c", get(|| async { Html("<p>Gamma.</p>") }))
+            .route("/hang", get(std::future::pending::<Html<&str>>));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let outgoing = crate::settings::Outgoing::default();
+        let reader = PageReader::new(&outgoing, &[("example.test".into(), address)]).unwrap();
+        let bounds = CrawlBounds {
+            depth: 1,
+            limit: 10,
+            max_chars: 100,
+            include_links: false,
+            include_records: false,
+            chunking: None,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            language: crate::fetch::AcceptLanguage::default(),
+            include_sitemap: false,
+        };
+        let seed = format!("http://example.test:{}/", address.port());
+        // The first limit falls into the pause after `/a`, the second into
+        // the fetch that never answers.
+        for time in [1_800, 2_600].map(Duration::from_millis) {
+            let report = crawl_site(&reader, &seed, &bounds, time).await.unwrap();
+            let read: Vec<_> = report
+                .pages
+                .iter()
+                .map(|page| (page.status, path_target(&page.url)))
+                .collect();
+            assert_eq!(read, [("ok", "/".into()), ("ok", "/a".into())], "{time:?}");
+            assert!(report.truncated);
+            assert!(report.errors[0].contains("deadline"), "{:?}", report.errors);
+            assert!(report.elapsed_ms < time.as_millis() as u64 + 500);
+        }
     }
 
     #[test]

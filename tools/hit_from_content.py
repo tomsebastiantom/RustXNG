@@ -24,7 +24,7 @@ def rank(results: list[dict], gold: str | list[str]) -> int | None:
 def gold_by_id() -> dict:
     """Gold URLs from the question file, so a fixed gold applies to every
     backend without re-collecting them."""
-    path = Path("bench/quality-questions.json")
+    path = Path("bench/quality-questions-100.json")
     if not path.exists():
         return {}
     data = json.loads(path.read_text(encoding="utf-8"))
