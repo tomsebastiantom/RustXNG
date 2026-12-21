@@ -5,6 +5,7 @@
 //! functions are synchronous; the network layer is asynchronous.
 
 pub mod mcp;
+pub mod relevance;
 pub mod state;
 pub mod template;
 pub mod util;

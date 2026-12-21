@@ -783,7 +783,40 @@ impl Searcher {
                 .iter()
                 .any(|disabled| disabled.eq_ignore_ascii_case(engine.name()))
         });
+        if explicit.is_empty() {
+            self.apply_engine_priority(&mut selected);
+        }
         selected
+    }
+
+    /// Put configured default providers first without dropping the rest.
+    ///
+    /// The sort is stable, so engines with the same configured rank keep their
+    /// registry order. Health and language ranking still run afterwards and
+    /// may move a degraded provider behind healthy ones.
+    fn apply_engine_priority(&self, engines: &mut [EngineHandle]) {
+        if self.settings.search.engine_priority.is_empty() {
+            return;
+        }
+        let mut positions = BTreeMap::new();
+        for (index, name) in self.settings.search.engine_priority.iter().enumerate() {
+            let key = name.trim().to_lowercase();
+            if !key.is_empty() {
+                positions.entry(key).or_insert(index);
+            }
+        }
+        if positions.is_empty() {
+            return;
+        }
+        engines.sort_by_key(|engine| {
+            let name = engine.name().to_lowercase();
+            let id = engine.engine_id().to_lowercase();
+            positions
+                .get(&name)
+                .or_else(|| positions.get(&id))
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
     }
 
     /// The stable health sort keeps language and intent preferences only on equal scores.
@@ -803,7 +836,12 @@ impl Searcher {
             SearchIntent::Factual => &[SCIENCE],
             SearchIntent::Navigational | SearchIntent::Informational => &[],
         };
-        if prefer_language || !preferred.is_empty() {
+        // An explicit provider priority is the operator's ordering choice.
+        // Keep health-based demotion, but do not let language/intent hints
+        // silently move another engine ahead of it.
+        if self.settings.search.engine_priority.is_empty()
+            && (prefer_language || !preferred.is_empty())
+        {
             engines.sort_by_cached_key(|engine| {
                 let matches_intent = engine.categories().iter().any(|category| {
                     preferred.contains(&crate::categories::normalize(category).as_str())
@@ -1629,6 +1667,19 @@ impl Searcher {
 
         Metrics::incr(&self.metrics.engine_requests, 1);
         let items = self.run_engine_inner(engine, request, timeout).await;
+        let items = match items {
+            Ok(items)
+                if engine.meta().opt_bool("relevance_gate").unwrap_or(false)
+                    && !crate::engine::relevance::looks_relevant(
+                        &request.query.query_text(),
+                        &items,
+                    ) =>
+            {
+                tracing::debug!(engine = %name, "engine batch rejected by the relevance gate");
+                Err(FailureKind::Suspicious)
+            }
+            other => other,
+        };
         let elapsed = started.elapsed();
 
         match &items {
@@ -2403,6 +2454,24 @@ mod orchestration_tests {
             })
         }
 
+        /// An offline engine with the per-batch relevance gate enabled.
+        fn with_relevance_gate(name: &str, categories: &[&str], results: usize) -> Arc<Self> {
+            let mut engine = Self::build(name, categories, results, false);
+            let inner = std::sync::Arc::get_mut(&mut engine).unwrap();
+            inner
+                .meta
+                .extra
+                .insert("relevance_gate".into(), toml::Value::Boolean(true));
+            engine
+        }
+
+        fn with_language_support(name: &str, categories: &[&str], results: usize) -> Arc<Self> {
+            let mut engine = Self::build(name, categories, results, false);
+            let inner = std::sync::Arc::get_mut(&mut engine).unwrap();
+            inner.meta.language_support = true;
+            engine
+        }
+
         /// An engine on the network path whose `build_request` panics.
         fn panicking(name: &str, categories: &[&str]) -> Arc<Self> {
             let mut engine = Self::build(name, categories, 0, false);
@@ -2506,6 +2575,54 @@ mod orchestration_tests {
 
     fn searcher_for_routes(engine: EngineHandle) -> Searcher {
         searcher(vec![engine])
+    }
+
+    #[test]
+    fn configured_engine_priority_orders_default_selection() {
+        let alpha = FakeEngine::build("alpha", &["general"], 1, false);
+        let beta = FakeEngine::build("beta", &["general"], 1, false);
+        let gamma = FakeEngine::build("gamma", &["general"], 1, false);
+        let mut searcher = searcher(vec![alpha, beta, gamma]);
+        Arc::get_mut(&mut searcher.settings)
+            .unwrap()
+            .search
+            .engine_priority = vec!["gamma".into(), "alpha".into()];
+        let request = SearchRequest::new(query("anything", &searcher.registry));
+        let names: Vec<String> = searcher
+            .select_engines(&request)
+            .iter()
+            .map(|engine| engine.name().to_string())
+            .collect();
+        assert_eq!(names, vec!["gamma", "alpha", "beta"]);
+    }
+
+    #[test]
+    fn configured_engine_priority_survives_language_preference() {
+        let preferred = FakeEngine::build("preferred", &["general"], 1, false);
+        let language = FakeEngine::with_language_support("language", &["general"], 1);
+        let mut searcher = searcher(vec![preferred.clone(), language.clone()]);
+        Arc::get_mut(&mut searcher.settings)
+            .unwrap()
+            .search
+            .engine_priority = vec!["preferred".into()];
+        let mut engines: Vec<EngineHandle> = vec![preferred, language];
+        let understanding = Query::parse("anything", &searcher.registry, &[]).understanding();
+        searcher.rank_engines_by_health(&mut engines, &understanding, true);
+        let names: Vec<&str> = engines.iter().map(|engine| engine.name()).collect();
+        assert_eq!(names, vec!["preferred", "language"]);
+    }
+
+    #[tokio::test]
+    async fn relevance_gate_rejects_an_off_topic_engine_batch() {
+        let engine = FakeEngine::with_relevance_gate("gated", &["general"], 4);
+        let searcher = searcher(vec![engine.clone()]);
+        let request =
+            SearchRequest::new(query("kubernetes pod crashloopbackoff", &searcher.registry));
+        let handle = searcher.registry.get("gated").unwrap().clone();
+        let outcome = searcher
+            .run_engine(&handle, &request, Instant::now() + Duration::from_secs(5))
+            .await;
+        assert!(matches!(outcome.items, Err(FailureKind::Suspicious)));
     }
 
     fn with_local_index(engines: Vec<EngineHandle>) -> (tempfile::TempDir, Searcher) {

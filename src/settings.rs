@@ -631,6 +631,10 @@ pub struct Search {
     /// listed here runs even if it ships disabled. This is how a reviewed,
     /// "clean" provider set is pinned (see `settings.clean.toml`).
     pub engine_allowlist: Vec<String>,
+    /// Preferred order for default engine selection (display name or engine
+    /// id, case-insensitive). Engines not listed follow in registry order.
+    /// Explicit `!engine` selections keep their requested order.
+    pub engine_priority: Vec<String>,
     /// Longest page text returned per result by include_raw_content.
     pub raw_content_chars: usize,
     /// Optional command for JavaScript page rendering.
@@ -805,6 +809,7 @@ impl Default for Search {
             official_sites_weight: 1.0,
             official_sites_wait_ms: 400,
             engine_allowlist: Vec::new(),
+            engine_priority: Vec::new(),
             raw_content_chars: 8_000,
             page_renderer_command: Vec::new(),
             page_renderer_fallback: PageRendererFallback::default(),

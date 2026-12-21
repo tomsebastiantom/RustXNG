@@ -1,0 +1,134 @@
+# Separate fallback profile. The shipped settings.toml is left untouched.
+#
+# Use it with:
+#   rustxng --profile standard --config settings.search-fallback.toml
+#
+# The plugin can pass this file for the active profile later, so the default
+# profile is not modified by installing the plugin.
+
+use_default_settings = true
+
+[search]
+strategy = "staged"
+staged_tier = 1
+staged_min_results = 1
+timeout_limit = 15.0
+engine_priority = [
+  "exa mcp",
+  "tavily",
+  "parallel mcp",
+  "firecrawl",
+  "keenable",
+  "anysearch",
+  "you",
+  "bing",
+]
+
+[[engines]]
+name = "bing"
+engine = "bing"
+shortcut = "bi"
+categories = ["general", "web"]
+disabled = false
+relevance_gate = true
+weight = 1.0
+timeout = 4.0
+
+[[engines]]
+name = "exa mcp"
+engine = "mcp_http"
+shortcut = "exmcp"
+categories = ["general", "web"]
+search_url = "https://mcp.exa.ai/mcp"
+tool = "web_search_exa"
+arguments = { query = "{query}", numResults = 5 }
+result_format = "exa_text"
+disabled = false
+weight = 1.5
+timeout = 20.0
+
+[[engines]]
+name = "tavily"
+engine = "json_engine"
+shortcut = "tav"
+categories = ["general", "web"]
+search_url = "https://api.tavily.com/search"
+request_body_json = { query = "{query}", max_results = 5, search_depth = "basic" }
+results_query = "results"
+url_query = "url"
+title_query = "title"
+content_query = "content"
+headers = { "x-tavily-access-mode" = "keyless", accept = "application/json" }
+disabled = false
+weight = 1.2
+timeout = 15.0
+
+[[engines]]
+name = "parallel mcp"
+engine = "mcp_http"
+shortcut = "pmcp"
+categories = ["general", "web"]
+search_url = "https://search.parallel.ai/mcp"
+tool = "web_search"
+arguments = { objective = "{query}", search_queries = ["{query}"], session_id = "{session_id}" }
+result_format = "parallel_json"
+disabled = false
+weight = 1.3
+timeout = 25.0
+
+[[engines]]
+name = "firecrawl"
+engine = "json_engine"
+shortcut = "fcrl"
+categories = ["general", "web"]
+search_url = "https://api.firecrawl.dev/v2/search"
+request_body_json = { query = "{query}", limit = 5 }
+results_query = "data/web"
+url_query = "url"
+title_query = "title"
+content_query = "description"
+headers = { accept = "application/json" }
+disabled = false
+weight = 1.0
+timeout = 20.0
+
+[[engines]]
+name = "keenable"
+engine = "keenable"
+shortcut = "keen"
+categories = ["general"]
+disabled = false
+relevance_gate = true
+weight = 1.0
+timeout = 12.0
+
+[[engines]]
+name = "anysearch"
+engine = "json_engine"
+shortcut = "anys"
+categories = ["general", "web"]
+search_url = "https://api.anysearch.com/v1/search"
+request_body_json = { query = "{query}", max_results = 5 }
+results_query = "data/results"
+url_query = "url"
+title_query = "title"
+content_query = "snippet"
+relevance_gate = true
+disabled = false
+weight = 1.0
+timeout = 12.0
+
+[[engines]]
+name = "you"
+engine = "json_engine"
+shortcut = "you"
+categories = ["general", "web"]
+search_url = "https://api.you.com/v1/agents/search?query={query}&count=5"
+results_query = "results/web"
+url_query = "url"
+title_query = "title"
+content_query = "description"
+headers = { accept = "application/json", "user-agent" = "rustxng-search" }
+disabled = false
+weight = 0.8
+timeout = 15.0
