@@ -1,0 +1,149 @@
+name: plugin-release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and release
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: plugin-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install PDF test dependencies
+        run: sudo apt-get update && sudo apt-get install -y poppler-utils poppler-data
+      - name: Run library tests
+        run: cargo test --locked --lib
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+            artifact: rustxng
+            musl: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: rustxng
+          - os: macos-15
+            target: aarch64-apple-darwin
+            artifact: rustxng
+          - os: macos-15
+            target: x86_64-apple-darwin
+            artifact: rustxng
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: rustxng.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: plugin-release-${{ matrix.target }}
+      - name: Install musl tools
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build release binary
+        run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Stage release asset and checksum
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARTIFACT: ${{ matrix.artifact }}
+        run: |
+          set -euo pipefail
+          name="rustxng-${RELEASE_TAG}-${TARGET}"
+          if [[ "$ARTIFACT" == *.exe ]]; then name="${name}.exe"; fi
+          mkdir -p dist
+          cp "target/${TARGET}/release/${ARTIFACT}" "dist/${name}"
+          export ASSET_NAME="$name"
+          python - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+
+          name = os.environ["ASSET_NAME"]
+          path = Path("dist") / name
+          digest = hashlib.sha256(path.read_bytes()).hexdigest()
+          Path("dist", name + ".sha256").write_text(
+              f"{digest}  {name}\n", encoding="utf-8", newline="\n"
+          )
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify asset set
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in \
+            x86_64-unknown-linux-musl \
+            aarch64-unknown-linux-gnu \
+            aarch64-apple-darwin \
+            x86_64-apple-darwin \
+            x86_64-pc-windows-msvc; do
+            name="rustxng-${RELEASE_TAG}-${target}"
+            if [[ "$target" == *windows* ]]; then name="${name}.exe"; fi
+            test -f "dist/${name}"
+            test -f "dist/${name}.sha256"
+          done
+          ls -l dist
+      - name: Publish GitHub release
+        shell: bash
+        run: |
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "RustXNG $RELEASE_TAG" \
+              --generate-notes \
+              --prerelease \
+              --verify-tag
+          fi
